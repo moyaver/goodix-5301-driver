@@ -1,0 +1,6 @@
+captures/
+libfprint/
+__pycache__/
+*.pyc
+*.pgm
+*.png

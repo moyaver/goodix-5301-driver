@@ -1,0 +1,3051 @@
+From 05dcd2499c8f00cb37397c85ea52d643cb9c132d Mon Sep 17 00:00:00 2001
+From: Mohammad Jaber <mhammadjaber00@outlook.com>
+Date: Sat, 26 Dec 2026 07:52:37 +0200
+Subject: [PATCH] goodix5301: Add driver for Goodix 27c6:5301 (Milan F /
+ GF3208) with SIGFM
+
+---
+ libfprint/drivers/goodix5301/goodix5301.c     | 1359 +++++++++++++++++
+ libfprint/drivers/goodix5301/goodix5301.h     |   32 +
+ .../drivers/goodix5301/goodix5301_proto.c     |  631 ++++++++
+ .../drivers/goodix5301/goodix5301_proto.h     |  159 ++
+ .../drivers/goodix5301/goodix5301_sigfm.cpp   |  402 +++++
+ .../drivers/goodix5301/goodix5301_sigfm.h     |   55 +
+ libfprint/fprint-list-udev-hwdb.c             |    1 -
+ libfprint/meson.build                         |    6 +
+ meson.build                                   |   30 +
+ tests/meson.build                             |   16 +
+ tests/test-goodix5301.c                       |  223 +++
+ 11 files changed, 2913 insertions(+), 1 deletion(-)
+ create mode 100644 libfprint/drivers/goodix5301/goodix5301.c
+ create mode 100644 libfprint/drivers/goodix5301/goodix5301.h
+ create mode 100644 libfprint/drivers/goodix5301/goodix5301_proto.c
+ create mode 100644 libfprint/drivers/goodix5301/goodix5301_proto.h
+ create mode 100644 libfprint/drivers/goodix5301/goodix5301_sigfm.cpp
+ create mode 100644 libfprint/drivers/goodix5301/goodix5301_sigfm.h
+ create mode 100644 tests/test-goodix5301.c
+
+diff --git a/libfprint/drivers/goodix5301/goodix5301.c b/libfprint/drivers/goodix5301/goodix5301.c
+new file mode 100644
+index 0000000..e81f189
+--- /dev/null
++++ b/libfprint/drivers/goodix5301/goodix5301.c
+@@ -0,0 +1,1359 @@
++/*
++ * Goodix 27c6:5301 ("Milan F" / GF3208) fingerprint driver for libfprint.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#define FP_COMPONENT "goodix5301"
++
++#include "drivers_api.h"
++#include "goodix5301.h"
++#include "goodix5301_proto.h"
++#include "goodix5301_sigfm.h"
++
++#include <string.h>
++
++#define G5301_EP_OUT             (0x03 | FPI_USB_ENDPOINT_OUT)
++#define G5301_EP_IN              (0x01 | FPI_USB_ENDPOINT_IN)
++
++#define G5301_TIMEOUT_MS         2000
++#define G5301_IMG_TIMEOUT_MS     3000
++#define G5301_DRAIN_TIMEOUT_MS   100
++#define G5301_MAX_DRAIN_PKTS     512
++#define G5301_MAX_ZLPS           16
++#define G5301_MAX_CRC_RETRIES    5
++
++#define G5301_ENROLL_STAGES      10
++#define G5301_POLL_INTERVAL_MS   25
++#define G5301_FINGER_ON_CONTRAST 25.0
++#define G5301_FINGER_OFF_CONTRAST 9.0
++#define G5301_BG_QUIET_CONTRAST  8.0
++#define G5301_STALE_BG_RISE      100.0
++#define G5301_SETTLE_FRAMES      3
++
++typedef enum {
++  G5301_ACTION_NONE = 0,
++  G5301_ACTION_ENROLL,
++  G5301_ACTION_VERIFY,
++  G5301_ACTION_IDENTIFY,
++  G5301_ACTION_CAPTURE,
++} G5301ActiveAction;
++
++typedef enum {
++  G5301_SCAN_WAIT_FINGER_ON = 0,
++  G5301_SCAN_WAIT_FINGER_OFF,
++} G5301ScanState;
++
++typedef void (*G5301CmdCallback) (FpiDeviceGoodix5301 *self,
++                                  guint8               ack_flags,
++                                  const guint8        *reply_payload,
++                                  gsize                reply_len,
++                                  GError              *error);
++
++struct _FpiDeviceGoodix5301
++{
++  FpDevice            parent;
++
++  gboolean            iface0_claimed;
++  gboolean            iface1_claimed;
++
++  G5301Reassembler    reassembler;
++  GByteArray         *rx_msg;
++
++  /* Active command transaction */
++  guint8              cmd_opcode;
++  gboolean            cmd_expect_reply;
++  gboolean            cmd_check_reply_cksum;
++  gboolean            cmd_got_ack;
++  guint8              cmd_ack_flags;
++  guint               cmd_timeout_ms;
++  guint               cmd_zlp_count;
++  GByteArray         *cmd_tx_packets;
++  gsize               cmd_tx_offset;
++  G5301CmdCallback    cmd_cb;
++
++  /* Open sequence */
++  gint                drain_count;
++  guint8              otp[32];
++  gsize               otp_len;
++  guint8              config[G5301_CONFIG_LEN];
++  guint16             background[G5301_IMG_PIXELS];
++  double              bg_mean;
++  gboolean            have_bg;
++
++  /* Active scan / enroll / verify / identify state */
++  G5301ActiveAction   active_action;
++  G5301ScanState      scan_state;
++  gboolean            in_flight;
++  GSource            *poll_source;
++  gint                settle_count;
++  gboolean            discard_first;
++  double              best_settle_contrast;
++  double              captured_contrast;
++  gint                crc_errors;
++  gint                enroll_stage;
++  GPtrArray          *enroll_templates; /* GBytes* */
++  guint16            *best_frame;
++  guint16             last_frame[G5301_IMG_PIXELS];
++  guint8              last_diff8[G5301_IMG_PIXELS];
++};
++
++G_DEFINE_TYPE (FpiDeviceGoodix5301, fpi_device_goodix5301, FP_TYPE_DEVICE)
++
++static const FpIdEntry id_table[] = {
++  { .vid = 0x27c6, .pid = 0x5301 },
++  { .vid = 0, .pid = 0, .driver_data = 0 },
++};
++
++/* Forward declarations */
++static void start_rx_packet (FpiDeviceGoodix5301 *self);
++static void start_tx_next_packet (FpiDeviceGoodix5301 *self);
++static void schedule_poll (FpiDeviceGoodix5301 *self);
++static void finish_action_with_sleep (FpiDeviceGoodix5301 *self,
++                                      GError              *error);
++
++static void
++clear_poll_source (FpiDeviceGoodix5301 *self)
++{
++  if (self->poll_source != NULL)
++    {
++      /* fpi_device_add_timeout() returns a borrowed GSource; do not unref it. */
++      g_source_destroy (self->poll_source);
++      self->poll_source = NULL;
++    }
++}
++
++static void
++complete_cmd (FpiDeviceGoodix5301 *self,
++              guint8               ack_flags,
++              const guint8        *reply_payload,
++              gsize                reply_len,
++              GError              *error)
++{
++  G5301CmdCallback cb = self->cmd_cb;
++
++  self->cmd_cb = NULL;
++  self->in_flight = FALSE;
++  if (cb != NULL)
++    cb (self, ack_flags, reply_payload, reply_len, error);
++  else if (error != NULL)
++    g_error_free (error);
++}
++
++static void
++rx_packet_cb (FpiUsbTransfer *transfer,
++              FpDevice       *device,
++              gpointer        user_data,
++              GError         *error)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++  guint8 msg_cmd = 0;
++  const guint8 *msg_payload = NULL;
++  gsize msg_payload_len = 0;
++  gint feed_rc;
++
++  (void) user_data;
++
++  if (error != NULL)
++    {
++      complete_cmd (self, 0, NULL, 0, error);
++      return;
++    }
++
++  if (transfer->actual_length == 0)
++    {
++      self->cmd_zlp_count++;
++      if (self->cmd_zlp_count > G5301_MAX_ZLPS)
++        {
++          complete_cmd (self, 0, NULL, 0,
++                        fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                  "Too many consecutive ZLPs"));
++          return;
++        }
++      start_rx_packet (self);
++      return;
++    }
++
++  self->cmd_zlp_count = 0;
++
++  if ((gsize) transfer->actual_length != G5301_PKT_SIZE)
++    {
++      complete_cmd (self, 0, NULL, 0,
++                    fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                              "Short packet received: %" G_GSSIZE_FORMAT,
++                                              transfer->actual_length));
++      return;
++    }
++
++  feed_rc = g5301_reassembler_feed (&self->reassembler,
++                                    transfer->buffer,
++                                    (gsize) transfer->actual_length,
++                                    self->rx_msg);
++  if (feed_rc < 0)
++    {
++      complete_cmd (self, 0, NULL, 0,
++                    fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                              "Invalid packet framing from sensor"));
++      return;
++    }
++
++  if (feed_rc == 0)
++    {
++      start_rx_packet (self);
++      return;
++    }
++
++  /* Complete message assembled. */
++  if (!self->cmd_got_ack)
++    {
++      guint8 acked_cmd = 0;
++      guint8 flags = 0;
++
++      if (!g5301_decode_message (self->rx_msg->data, self->rx_msg->len, TRUE,
++                                 &msg_cmd, &msg_payload, &msg_payload_len) ||
++          msg_cmd != G5301_CMD_ACK ||
++          !g5301_parse_ack (msg_payload, msg_payload_len, &acked_cmd, &flags) ||
++          acked_cmd != self->cmd_opcode ||
++          (flags & G5301_ACK_FLAG_OK) == 0)
++        {
++          complete_cmd (self, 0, NULL, 0,
++                        fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                  "Invalid ACK for command 0x%02x (got cmd 0x%02x)",
++                                                  self->cmd_opcode, msg_cmd));
++          return;
++        }
++
++      self->cmd_got_ack = TRUE;
++      self->cmd_ack_flags = flags;
++
++      if (!self->cmd_expect_reply)
++        {
++          complete_cmd (self, flags, NULL, 0, NULL);
++          return;
++        }
++
++      start_rx_packet (self);
++      return;
++    }
++
++  if (!g5301_decode_message (self->rx_msg->data, self->rx_msg->len,
++                             self->cmd_check_reply_cksum,
++                             &msg_cmd, &msg_payload, &msg_payload_len) ||
++      msg_cmd != self->cmd_opcode)
++    {
++      complete_cmd (self, 0, NULL, 0,
++                    fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                              "Invalid reply for command 0x%02x (got 0x%02x)",
++                                              self->cmd_opcode, msg_cmd));
++      return;
++    }
++
++  complete_cmd (self, self->cmd_ack_flags, msg_payload, msg_payload_len, NULL);
++}
++
++static void
++start_rx_packet (FpiDeviceGoodix5301 *self)
++{
++  FpiUsbTransfer *transfer = fpi_usb_transfer_new (FP_DEVICE (self));
++
++  transfer->short_is_error = FALSE;
++  fpi_usb_transfer_fill_bulk (transfer, G5301_EP_IN, G5301_PKT_SIZE);
++  fpi_usb_transfer_submit (transfer, self->cmd_timeout_ms, NULL,
++                           rx_packet_cb, NULL);
++}
++
++static void
++tx_packet_cb (FpiUsbTransfer *transfer,
++              FpDevice       *device,
++              gpointer        user_data,
++              GError         *error)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++
++  (void) transfer;
++  (void) user_data;
++
++  if (error != NULL)
++    {
++      complete_cmd (self, 0, NULL, 0, error);
++      return;
++    }
++
++  self->cmd_tx_offset += G5301_PKT_SIZE;
++  if (self->cmd_tx_offset < self->cmd_tx_packets->len)
++    start_tx_next_packet (self);
++  else
++    start_rx_packet (self);
++}
++
++static void
++start_tx_next_packet (FpiDeviceGoodix5301 *self)
++{
++  FpiUsbTransfer *transfer = fpi_usb_transfer_new (FP_DEVICE (self));
++  guint8 *buf = g_memdup2 (self->cmd_tx_packets->data + self->cmd_tx_offset,
++                           G5301_PKT_SIZE);
++
++  fpi_usb_transfer_fill_bulk_full (transfer, G5301_EP_OUT,
++                                   buf, G5301_PKT_SIZE, g_free);
++  fpi_usb_transfer_submit (transfer, self->cmd_timeout_ms, NULL,
++                           tx_packet_cb, NULL);
++}
++
++static void
++send_cmd (FpiDeviceGoodix5301 *self,
++          guint8               cmd,
++          const guint8        *payload,
++          gsize                payload_len,
++          gboolean             expect_reply,
++          gboolean             check_reply_cksum,
++          guint                timeout_ms,
++          G5301CmdCallback     cb)
++{
++  g_autoptr(GByteArray) msg = g_byte_array_new ();
++
++  g_assert (!self->in_flight);
++
++  if (!g5301_encode_message (cmd, payload, payload_len, TRUE, msg) ||
++      !g5301_packetize (msg->data, msg->len, self->cmd_tx_packets))
++    {
++      GError *err = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                              "Refused or failed to encode cmd 0x%02x",
++                                              cmd);
++      cb (self, 0, NULL, 0, err);
++      return;
++    }
++
++  g5301_reassembler_reset (&self->reassembler);
++  self->cmd_opcode = cmd;
++  self->cmd_expect_reply = expect_reply;
++  self->cmd_check_reply_cksum = check_reply_cksum;
++  self->cmd_got_ack = FALSE;
++  self->cmd_ack_flags = 0;
++  self->cmd_timeout_ms = timeout_ms;
++  self->cmd_zlp_count = 0;
++  self->cmd_tx_offset = 0;
++  self->cmd_cb = cb;
++  self->in_flight = TRUE;
++
++  start_tx_next_packet (self);
++}
++
++/* ---------------- Open sequence SSM ---------------- */
++
++typedef enum {
++  OPEN_STATE_DRAIN = 0,
++  OPEN_STATE_NOP,
++  OPEN_STATE_FW_VERSION,
++  OPEN_STATE_RESET,
++  OPEN_STATE_CHIP_ID,
++  OPEN_STATE_OTP,
++  OPEN_STATE_UPLOAD_CONFIG,
++  OPEN_STATE_BASELINE,
++  OPEN_STATE_NUM,
++} OpenState;
++
++static void
++open_cmd_cb (FpiDeviceGoodix5301 *self,
++             guint8               ack_flags,
++             const guint8        *reply_payload,
++             gsize                reply_len,
++             GError              *error)
++{
++  FpiSsm *ssm = g_object_get_data (G_OBJECT (self), "goodix5301-open-ssm");
++  OpenState state;
++
++  (void) ack_flags;
++
++  if (ssm == NULL)
++    {
++      g_clear_error (&error);
++      return;
++    }
++
++  if (error != NULL)
++    {
++      fpi_ssm_mark_failed (ssm, error);
++      return;
++    }
++
++  state = (OpenState) fpi_ssm_get_cur_state (ssm);
++  switch (state)
++    {
++    case OPEN_STATE_DRAIN:
++    case OPEN_STATE_NOP:
++    case OPEN_STATE_RESET:
++    case OPEN_STATE_UPLOAD_CONFIG:
++      break;
++
++    case OPEN_STATE_FW_VERSION:
++      {
++        g_autofree gchar *fw = g_strndup ((const gchar *) reply_payload, reply_len);
++        for (gsize i = 0; i < reply_len; i++)
++          {
++            if (fw[i] == '\0')
++              fw[i] = ' ';
++          }
++        fp_dbg ("Firmware: %s", g_strstrip (fw));
++      }
++      break;
++
++    case OPEN_STATE_CHIP_ID:
++      {
++        guint32 chip_id = 0;
++
++        if (!g5301_parse_chip_id (reply_payload, reply_len, &chip_id) ||
++            chip_id != G5301_CHIP_ID_MILAN_F)
++          {
++            fpi_ssm_mark_failed (ssm,
++                                 fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
++                                                           "Unexpected Goodix chip ID: 0x%04x",
++                                                           chip_id));
++            return;
++          }
++        fp_dbg ("Chip ID: 0x%04x", chip_id);
++      }
++      break;
++
++    case OPEN_STATE_OTP:
++      {
++        guint16 tcode = 0;
++        guint8 diff = 0;
++
++        self->otp_len = reply_len < sizeof (self->otp) ? reply_len : sizeof (self->otp);
++        memcpy (self->otp, reply_payload, self->otp_len);
++        if (g5301_parse_otp_calibration (self->otp, self->otp_len, &tcode, &diff))
++          fp_dbg ("OTP calibration: tcode=%u diff=0x%02x", tcode, diff);
++        else
++          fp_dbg ("OTP calibration: not valid, using base config");
++        g5301_build_config (self->otp, self->otp_len, self->config);
++      }
++      break;
++
++    case OPEN_STATE_BASELINE:
++      if (!g5301_decode_image_payload (reply_payload, reply_len, self->background, TRUE))
++        {
++          fp_dbg ("Initial baseline frame CRC/size invalid; will retake during scan");
++          self->have_bg = FALSE;
++        }
++      else
++        {
++          self->bg_mean = g5301_frame_mean (self->background, G5301_IMG_PIXELS);
++          self->have_bg = TRUE;
++          fp_dbg ("Baseline captured (mean=%.1f)", self->bg_mean);
++        }
++      break;
++
++    case OPEN_STATE_NUM:
++      g_assert_not_reached ();
++    }
++
++  fpi_ssm_next_state (ssm);
++}
++
++static void
++open_drain_cb (FpiUsbTransfer *transfer,
++               FpDevice       *device,
++               gpointer        user_data,
++               GError         *error)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++  FpiSsm *ssm = user_data;
++
++  (void) transfer;
++
++  if (error != NULL)
++    {
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          g_error_free (error);
++          if (self->drain_count > 0)
++            fp_dbg ("Drained %d stale packet(s)", self->drain_count);
++          fpi_ssm_next_state (ssm);
++          return;
++        }
++      fpi_ssm_mark_failed (ssm, error);
++      return;
++    }
++
++  self->drain_count++;
++  if (self->drain_count >= G5301_MAX_DRAIN_PKTS)
++    {
++      fpi_ssm_next_state (ssm);
++      return;
++    }
++
++  {
++    FpiUsbTransfer *next = fpi_usb_transfer_new (device);
++
++    next->short_is_error = FALSE;
++    fpi_usb_transfer_fill_bulk (next, G5301_EP_IN, G5301_PKT_SIZE);
++    fpi_usb_transfer_submit (next, G5301_DRAIN_TIMEOUT_MS, NULL,
++                             open_drain_cb, ssm);
++  }
++}
++
++static void
++open_ssm_run (FpiSsm *ssm, FpDevice *device)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++  OpenState state = (OpenState) fpi_ssm_get_cur_state (ssm);
++
++  switch (state)
++    {
++    case OPEN_STATE_DRAIN:
++      {
++        FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
++
++        self->drain_count = 0;
++        transfer->short_is_error = FALSE;
++        fpi_usb_transfer_fill_bulk (transfer, G5301_EP_IN, G5301_PKT_SIZE);
++        fpi_usb_transfer_submit (transfer, G5301_DRAIN_TIMEOUT_MS, NULL,
++                                 open_drain_cb, ssm);
++      }
++      break;
++
++    case OPEN_STATE_NOP:
++      {
++        const guint8 p[] = { 0x00, 0x00 };
++        send_cmd (self, G5301_CMD_NOP, p, sizeof (p), FALSE, TRUE,
++                  G5301_TIMEOUT_MS, open_cmd_cb);
++      }
++      break;
++
++    case OPEN_STATE_FW_VERSION:
++      {
++        const guint8 p[] = { 0x00, 0x00 };
++        send_cmd (self, G5301_CMD_FIRMWARE_VERSION, p, sizeof (p), TRUE, TRUE,
++                  G5301_TIMEOUT_MS, open_cmd_cb);
++      }
++      break;
++
++    case OPEN_STATE_RESET:
++      {
++        const guint8 p[] = { 0x01, 0x14 };
++        send_cmd (self, G5301_CMD_RESET, p, sizeof (p), TRUE, TRUE,
++                  G5301_TIMEOUT_MS, open_cmd_cb);
++      }
++      break;
++
++    case OPEN_STATE_CHIP_ID:
++      {
++        const guint8 p[] = { 0x00, 0x00, 0x00, 0x04, 0x00 };
++        send_cmd (self, G5301_CMD_READ_REG, p, sizeof (p), TRUE, TRUE,
++                  G5301_TIMEOUT_MS, open_cmd_cb);
++      }
++      break;
++
++    case OPEN_STATE_OTP:
++      {
++        const guint8 p[] = { 0x00, 0x00 };
++        send_cmd (self, G5301_CMD_READ_OTP, p, sizeof (p), TRUE, TRUE,
++                  G5301_TIMEOUT_MS, open_cmd_cb);
++      }
++      break;
++
++    case OPEN_STATE_UPLOAD_CONFIG:
++      send_cmd (self, G5301_CMD_UPLOAD_CONFIG, self->config, G5301_CONFIG_LEN,
++                TRUE, TRUE, G5301_TIMEOUT_MS, open_cmd_cb);
++      break;
++
++    case OPEN_STATE_BASELINE:
++      {
++        const guint8 p[] = { 0x01, 0x00 };
++        send_cmd (self, G5301_CMD_GET_IMAGE, p, sizeof (p), TRUE, FALSE,
++                  G5301_IMG_TIMEOUT_MS, open_cmd_cb);
++      }
++      break;
++
++    case OPEN_STATE_NUM:
++      g_assert_not_reached ();
++    }
++}
++
++static void
++open_sleep_done_cb (FpiDeviceGoodix5301 *self,
++                    guint8               ack_flags,
++                    const guint8        *reply_payload,
++                    gsize                reply_len,
++                    GError              *error)
++{
++  (void) ack_flags;
++  (void) reply_payload;
++  (void) reply_len;
++  g_clear_error (&error);
++  fpi_device_open_complete (FP_DEVICE (self), NULL);
++}
++
++static void
++open_ssm_done (FpiSsm *ssm, FpDevice *device, GError *error)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++
++  (void) ssm;
++  g_object_set_data (G_OBJECT (self), "goodix5301-open-ssm", NULL);
++
++  if (error != NULL)
++    {
++      GUsbDevice *usb = fpi_device_get_usb_device (device);
++
++      if (self->iface0_claimed)
++        {
++          g_usb_device_release_interface (usb, 0, G_USB_DEVICE_CLAIM_INTERFACE_NONE, NULL);
++          self->iface0_claimed = FALSE;
++        }
++      if (self->iface1_claimed)
++        {
++          g_usb_device_release_interface (usb, 1, G_USB_DEVICE_CLAIM_INTERFACE_NONE, NULL);
++          self->iface1_claimed = FALSE;
++        }
++      fpi_device_open_complete (device, error);
++      return;
++    }
++
++  {
++    const guint8 p[] = { 0x01, 0x00 };
++    send_cmd (self, G5301_CMD_SLEEP, p, sizeof (p), FALSE, TRUE,
++              G5301_TIMEOUT_MS, open_sleep_done_cb);
++  }
++}
++
++static gboolean
++claim_interface_detach_if_needed (GUsbDevice *usb, gint iface, GError **error)
++{
++  GError *local_err = NULL;
++
++  if (g_usb_device_claim_interface (usb, iface, G_USB_DEVICE_CLAIM_INTERFACE_NONE, &local_err))
++    return TRUE;
++
++  g_clear_error (&local_err);
++  return g_usb_device_claim_interface (usb,
++                                       iface,
++                                       G_USB_DEVICE_CLAIM_INTERFACE_BIND_KERNEL_DRIVER,
++                                       error);
++}
++
++static void
++dev_open (FpDevice *device)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++  GUsbDevice *usb = fpi_device_get_usb_device (device);
++  GError *error = NULL;
++  FpiSsm *ssm;
++
++  if (!claim_interface_detach_if_needed (usb, 0, &error))
++    {
++      fpi_device_open_complete (device, error);
++      return;
++    }
++  self->iface0_claimed = TRUE;
++
++  if (!claim_interface_detach_if_needed (usb, 1, &error))
++    {
++      g_usb_device_release_interface (usb, 0, G_USB_DEVICE_CLAIM_INTERFACE_NONE, NULL);
++      self->iface0_claimed = FALSE;
++      fpi_device_open_complete (device, error);
++      return;
++    }
++  self->iface1_claimed = TRUE;
++
++  ssm = fpi_ssm_new (device, open_ssm_run, OPEN_STATE_NUM);
++  g_object_set_data (G_OBJECT (self), "goodix5301-open-ssm", ssm);
++  fpi_ssm_start (ssm, open_ssm_done);
++}
++
++/* ---------------- Close ---------------- */
++
++static void
++close_sleep_done_cb (FpiDeviceGoodix5301 *self,
++                     guint8               ack_flags,
++                     const guint8        *reply_payload,
++                     gsize                reply_len,
++                     GError              *error)
++{
++  FpDevice *device = FP_DEVICE (self);
++  GUsbDevice *usb = fpi_device_get_usb_device (device);
++
++  (void) ack_flags;
++  (void) reply_payload;
++  (void) reply_len;
++  g_clear_error (&error);
++
++  if (self->iface0_claimed)
++    {
++      g_usb_device_release_interface (usb, 0, G_USB_DEVICE_CLAIM_INTERFACE_NONE, NULL);
++      self->iface0_claimed = FALSE;
++    }
++  if (self->iface1_claimed)
++    {
++      g_usb_device_release_interface (usb, 1, G_USB_DEVICE_CLAIM_INTERFACE_NONE, NULL);
++      self->iface1_claimed = FALSE;
++    }
++
++  fpi_device_close_complete (device, NULL);
++}
++
++static void
++dev_close (FpDevice *device)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++  const guint8 p[] = { 0x01, 0x00 };
++
++  clear_poll_source (self);
++  if (!self->in_flight && self->iface1_claimed)
++    {
++      send_cmd (self, G5301_CMD_SLEEP, p, sizeof (p), FALSE, TRUE,
++                G5301_TIMEOUT_MS, close_sleep_done_cb);
++      return;
++    }
++
++  close_sleep_done_cb (self, 0, NULL, 0, NULL);
++}
++
++/* ---------------- Matching helper (GTask thread) ---------------- */
++
++typedef struct
++{
++  GBytes    *probe_tpl;
++  GPtrArray *candidates; /* GPtrArray of GBytes* per FpPrint */
++  gint       matched_idx;
++  gint       best_score;
++} MatchJobData;
++
++static void
++match_job_data_free (gpointer data)
++{
++  MatchJobData *job = data;
++
++  g_clear_pointer (&job->probe_tpl, g_bytes_unref);
++  g_clear_pointer (&job->candidates, g_ptr_array_unref);
++  g_free (job);
++}
++
++static GPtrArray *
++extract_tpl_bytes_from_print (FpPrint *print)
++{
++  g_autoptr(GVariant) data = NULL;
++  GPtrArray *arr = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
++  GVariantIter iter;
++  GVariant *child = NULL;
++
++  g_object_get (print, "fpi-data", &data, NULL);
++  if (data == NULL || !g_variant_is_of_type (data, G_VARIANT_TYPE ("aay")))
++    return arr;
++
++  g_variant_iter_init (&iter, data);
++  while ((child = g_variant_iter_next_value (&iter)) != NULL)
++    {
++      gsize len = 0;
++      const guint8 *ptr = g_variant_get_fixed_array (child, &len, sizeof (guint8));
++
++      if (ptr != NULL && len > 0)
++        g_ptr_array_add (arr, g_bytes_new (ptr, len));
++      g_variant_unref (child);
++    }
++
++  return arr;
++}
++
++static void
++match_task_thread (GTask        *task,
++                   gpointer      source_object,
++                   gpointer      task_data,
++                   GCancellable *cancellable)
++{
++  MatchJobData *job = task_data;
++  gsize probe_len = 0;
++  const guint8 *probe_ptr = g_bytes_get_data (job->probe_tpl, &probe_len);
++  G5301SigfmTemplate *probe = g5301_sigfm_deserialize (probe_ptr, probe_len);
++
++  (void) source_object;
++  (void) cancellable;
++
++  job->matched_idx = -1;
++  job->best_score = 0;
++
++  if (probe == NULL)
++    {
++      g_task_return_boolean (task, FALSE);
++      return;
++    }
++
++  for (guint i = 0; i < job->candidates->len; i++)
++    {
++      GPtrArray *tpls = g_ptr_array_index (job->candidates, i);
++      gint print_best = 0;
++
++      for (guint j = 0; j < tpls->len; j++)
++        {
++          GBytes *b = g_ptr_array_index (tpls, j);
++          gsize len = 0;
++          const guint8 *ptr = g_bytes_get_data (b, &len);
++          G5301SigfmTemplate *cand = g5301_sigfm_deserialize (ptr, len);
++          gint score;
++
++          if (cand == NULL)
++            continue;
++          score = g5301_sigfm_match (probe, cand);
++          g5301_sigfm_free (cand);
++          if (score > print_best)
++            print_best = score;
++        }
++
++      if (print_best > job->best_score)
++        {
++          job->best_score = print_best;
++          if (print_best >= G5301_SIGFM_DEFAULT_THRESH)
++            job->matched_idx = (gint) i;
++        }
++    }
++
++  g5301_sigfm_free (probe);
++  g_task_return_boolean (task, TRUE);
++}
++
++/* ---------------- Action completion with sleep ---------------- */
++
++static void
++action_sleep_done_cb (FpiDeviceGoodix5301 *self,
++                      guint8               ack_flags,
++                      const guint8        *reply_payload,
++                      gsize                reply_len,
++                      GError              *error)
++{
++  FpDevice *device = FP_DEVICE (self);
++  G5301ActiveAction action = self->active_action;
++  GError *saved_err = g_object_steal_data (G_OBJECT (self), "goodix5301-action-err");
++
++  (void) ack_flags;
++  (void) reply_payload;
++  (void) reply_len;
++  g_clear_error (&error);
++
++  self->active_action = G5301_ACTION_NONE;
++  clear_poll_source (self);
++
++  switch (action)
++    {
++    case G5301_ACTION_ENROLL:
++      if (saved_err != NULL)
++        {
++          fpi_device_enroll_complete (device, NULL, saved_err);
++        }
++      else
++        {
++          FpPrint *print = NULL;
++          GVariantBuilder builder;
++
++          fpi_device_get_enroll_data (device, &print);
++          g_variant_builder_init (&builder, G_VARIANT_TYPE ("aay"));
++          for (guint i = 0; i < self->enroll_templates->len; i++)
++            {
++              GBytes *b = g_ptr_array_index (self->enroll_templates, i);
++              gsize len = 0;
++              const guint8 *ptr = g_bytes_get_data (b, &len);
++
++              g_variant_builder_add_value (&builder,
++                                           g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
++                                                                      ptr, len, sizeof (guint8)));
++            }
++
++          fpi_print_set_type (print, FPI_PRINT_RAW);
++          fpi_print_set_device_stored (print, FALSE);
++          g_object_set (print, "fpi-data", g_variant_builder_end (&builder), NULL);
++          fpi_device_enroll_complete (device, g_object_ref (print), NULL);
++        }
++      g_ptr_array_set_size (self->enroll_templates, 0);
++      break;
++
++    case G5301_ACTION_VERIFY:
++      fpi_device_verify_complete (device, saved_err);
++      break;
++
++    case G5301_ACTION_IDENTIFY:
++      fpi_device_identify_complete (device, saved_err);
++      break;
++
++    case G5301_ACTION_CAPTURE:
++      if (saved_err != NULL)
++        {
++          fpi_device_capture_complete (device, NULL, saved_err);
++        }
++      else
++        {
++          FpImage *img = fp_image_new (G5301_IMG_WIDTH, G5301_IMG_HEIGHT);
++
++          memcpy (img->data, self->last_diff8, G5301_IMG_PIXELS);
++          fpi_device_capture_complete (device, img, NULL);
++        }
++      break;
++
++    case G5301_ACTION_NONE:
++      g_clear_error (&saved_err);
++      break;
++    }
++}
++
++static void
++finish_action_with_sleep (FpiDeviceGoodix5301 *self, GError *error)
++{
++  const guint8 p[] = { 0x01, 0x00 };
++
++  clear_poll_source (self);
++  g_object_set_data_full (G_OBJECT (self), "goodix5301-action-err", error,
++                          error != NULL ? (GDestroyNotify) g_error_free : NULL);
++  send_cmd (self, G5301_CMD_SLEEP, p, sizeof (p), FALSE, TRUE,
++            G5301_TIMEOUT_MS, action_sleep_done_cb);
++}
++
++static void
++match_task_done_cb (GObject      *source_object,
++                    GAsyncResult *res,
++                    gpointer      user_data)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (source_object);
++  FpDevice *device = FP_DEVICE (self);
++  MatchJobData *job = user_data;
++  gboolean ok;
++
++  ok = g_task_propagate_boolean (G_TASK (res), NULL);
++  fp_info ("SIGFM match best_score=%d threshold=%d matched_idx=%d ok=%d",
++           job->best_score, G5301_SIGFM_DEFAULT_THRESH, job->matched_idx, ok);
++
++  if (fpi_device_action_is_cancelled (device))
++    {
++      finish_action_with_sleep (self, g_error_new_literal (G_IO_ERROR,
++                                                           G_IO_ERROR_CANCELLED,
++                                                           "Cancelled"));
++      return;
++    }
++
++  if (self->active_action == G5301_ACTION_VERIFY)
++    {
++      fpi_device_verify_report (device,
++                                (ok && job->matched_idx >= 0) ? FPI_MATCH_SUCCESS
++                                                              : FPI_MATCH_FAIL,
++                                NULL, NULL);
++    }
++  else if (self->active_action == G5301_ACTION_IDENTIFY)
++    {
++      FpPrint *matched = NULL;
++
++      if (ok && job->matched_idx >= 0)
++        {
++          GPtrArray *prints = NULL;
++
++          fpi_device_get_identify_data (device, &prints);
++          if (prints != NULL && (guint) job->matched_idx < prints->len)
++            matched = g_ptr_array_index (prints, (guint) job->matched_idx);
++        }
++      fpi_device_identify_report (device, matched, NULL, NULL);
++    }
++
++  finish_action_with_sleep (self, NULL);
++}
++
++/* ---------------- Polling state machine ---------------- */
++
++static void
++handle_captured_frame (FpiDeviceGoodix5301 *self)
++{
++  FpDevice *device = FP_DEVICE (self);
++  G5301SigfmTemplate *tpl = NULL;
++  uint8_t *ser = NULL;
++  size_t ser_len = 0;
++  GBytes *tpl_bytes = NULL;
++
++  g5301_build_diff_image8 (self->background, self->last_frame,
++                           self->last_diff8, G5301_IMG_PIXELS);
++
++  if (self->active_action == G5301_ACTION_CAPTURE)
++    {
++      finish_action_with_sleep (self, NULL);
++      return;
++    }
++
++  tpl = g5301_sigfm_extract (self->last_diff8, G5301_IMG_WIDTH, G5301_IMG_HEIGHT);
++  if (tpl == NULL)
++    {
++      fp_dbg ("SIGFM extraction failed (too few keypoints); asking retry");
++      self->scan_state = G5301_SCAN_WAIT_FINGER_OFF;
++      if (self->active_action == G5301_ACTION_ENROLL)
++        {
++          fpi_device_enroll_progress (device, self->enroll_stage, NULL,
++                                      fpi_device_retry_new (FP_DEVICE_RETRY_TOO_SHORT));
++          schedule_poll (self);
++        }
++      else if (self->active_action == G5301_ACTION_VERIFY)
++        {
++          fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL,
++                                    fpi_device_retry_new (FP_DEVICE_RETRY_TOO_SHORT));
++          finish_action_with_sleep (self, NULL);
++        }
++      else if (self->active_action == G5301_ACTION_IDENTIFY)
++        {
++          fpi_device_identify_report (device, NULL, NULL,
++                                      fpi_device_retry_new (FP_DEVICE_RETRY_TOO_SHORT));
++          finish_action_with_sleep (self, NULL);
++        }
++      return;
++    }
++
++  fp_info ("Captured finger frame (contrast=%.1f, kps=%u)",
++           self->captured_contrast, g5301_sigfm_keypoint_count (tpl));
++  ser = g5301_sigfm_serialize (tpl, &ser_len);
++  g5301_sigfm_free (tpl);
++  if (ser == NULL || ser_len == 0)
++    {
++      finish_action_with_sleep (self,
++                                fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                          "Failed to serialize SIGFM template"));
++      return;
++    }
++
++  tpl_bytes = g_bytes_new_with_free_func (ser, ser_len, free, ser);
++
++  if (self->active_action == G5301_ACTION_ENROLL)
++    {
++      g_ptr_array_add (self->enroll_templates, tpl_bytes);
++      self->enroll_stage++;
++      fpi_device_enroll_progress (device, self->enroll_stage, NULL, NULL);
++
++      if (self->enroll_stage >= G5301_ENROLL_STAGES)
++        {
++          finish_action_with_sleep (self, NULL);
++        }
++      else
++        {
++          self->scan_state = G5301_SCAN_WAIT_FINGER_OFF;
++          self->settle_count = 0;
++          schedule_poll (self);
++        }
++      return;
++    }
++
++  /* Verify or Identify: run matching in a GTask thread */
++  {
++    MatchJobData *job = g_new0 (MatchJobData, 1);
++    GTask *task;
++
++    job->probe_tpl = tpl_bytes;
++    job->candidates = g_ptr_array_new_with_free_func ((GDestroyNotify) g_ptr_array_unref);
++
++    if (self->active_action == G5301_ACTION_VERIFY)
++      {
++        FpPrint *print = NULL;
++
++        fpi_device_get_verify_data (device, &print);
++        g_ptr_array_add (job->candidates, extract_tpl_bytes_from_print (print));
++      }
++    else
++      {
++        GPtrArray *prints = NULL;
++
++        fpi_device_get_identify_data (device, &prints);
++        for (guint i = 0; prints != NULL && i < prints->len; i++)
++          {
++            FpPrint *p = g_ptr_array_index (prints, i);
++            g_ptr_array_add (job->candidates, extract_tpl_bytes_from_print (p));
++          }
++      }
++
++    task = g_task_new (self, fpi_device_get_cancellable (device),
++                       match_task_done_cb, job);
++    g_task_set_task_data (task, job, match_job_data_free);
++    g_task_run_in_thread (task, match_task_thread);
++    g_object_unref (task);
++  }
++}
++
++static void
++poll_image_cb (FpiDeviceGoodix5301 *self,
++               guint8               ack_flags,
++               const guint8        *reply_payload,
++               gsize                reply_len,
++               GError              *error)
++{
++  FpDevice *device = FP_DEVICE (self);
++  double mean;
++  double contrast;
++
++  (void) ack_flags;
++
++  if (fpi_device_action_is_cancelled (device))
++    {
++      g_clear_error (&error);
++      finish_action_with_sleep (self, g_error_new_literal (G_IO_ERROR,
++                                                           G_IO_ERROR_CANCELLED,
++                                                           "Cancelled"));
++      return;
++    }
++
++  if (error != NULL)
++    {
++      finish_action_with_sleep (self, error);
++      return;
++    }
++
++  if (!g5301_decode_image_payload (reply_payload, reply_len, self->last_frame, TRUE))
++    {
++      self->crc_errors++;
++      fp_dbg ("Image frame CRC/length check failed (%d/%d)",
++              self->crc_errors, G5301_MAX_CRC_RETRIES);
++      if (self->crc_errors >= G5301_MAX_CRC_RETRIES)
++        {
++          finish_action_with_sleep (self,
++                                    fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                              "Repeated image CRC failures"));
++          return;
++        }
++      schedule_poll (self);
++      return;
++    }
++
++  self->crc_errors = 0;
++
++  if (self->discard_first)
++    {
++      self->discard_first = FALSE;
++      fp_dbg ("Discarding first wake-up frame after sleep");
++      schedule_poll (self);
++      return;
++    }
++
++  mean = g5301_frame_mean (self->last_frame, G5301_IMG_PIXELS);
++
++  if (!self->have_bg)
++    {
++      memcpy (self->background, self->last_frame, sizeof (self->background));
++      self->bg_mean = mean;
++      self->have_bg = TRUE;
++      schedule_poll (self);
++      return;
++    }
++
++  contrast = g5301_ridge_contrast (self->last_frame, self->background,
++                                   G5301_IMG_WIDTH, G5301_IMG_HEIGHT);
++
++  if (self->scan_state == G5301_SCAN_WAIT_FINGER_OFF)
++    {
++      if (contrast < G5301_FINGER_OFF_CONTRAST)
++        {
++          self->scan_state = G5301_SCAN_WAIT_FINGER_ON;
++          self->settle_count = 0;
++          self->best_settle_contrast = 0.0;
++          memcpy (self->background, self->last_frame, sizeof (self->background));
++          self->bg_mean = mean;
++        }
++      schedule_poll (self);
++      return;
++    }
++
++  /* Waiting for finger on */
++  if (mean - self->bg_mean > G5301_STALE_BG_RISE)
++    {
++      fp_dbg ("Background appears stale (mean %.1f -> %.1f); refreshing",
++              self->bg_mean, mean);
++      memcpy (self->background, self->last_frame, sizeof (self->background));
++      self->bg_mean = mean;
++      self->settle_count = 0;
++      self->best_settle_contrast = 0.0;
++      schedule_poll (self);
++      return;
++    }
++
++  if (contrast < G5301_BG_QUIET_CONTRAST)
++    {
++      memcpy (self->background, self->last_frame, sizeof (self->background));
++      self->bg_mean = mean;
++      self->settle_count = 0;
++      self->best_settle_contrast = 0.0;
++      schedule_poll (self);
++      return;
++    }
++
++  if (contrast >= G5301_FINGER_ON_CONTRAST)
++    {
++      if (self->settle_count == 0 || contrast > self->best_settle_contrast)
++        {
++          self->best_settle_contrast = contrast;
++          memcpy (self->best_frame, self->last_frame,
++                  sizeof (guint16) * G5301_IMG_PIXELS);
++        }
++      self->settle_count++;
++      fp_dbg ("Finger on (contrast=%.1f best=%.1f settle=%d/%d)",
++              contrast, self->best_settle_contrast,
++              self->settle_count, G5301_SETTLE_FRAMES);
++      if (self->settle_count >= G5301_SETTLE_FRAMES)
++        {
++          memcpy (self->last_frame, self->best_frame,
++                  sizeof (guint16) * G5301_IMG_PIXELS);
++          self->captured_contrast = self->best_settle_contrast;
++          self->settle_count = 0;
++          self->best_settle_contrast = 0.0;
++          handle_captured_frame (self);
++          return;
++        }
++    }
++  else
++    {
++      self->settle_count = 0;
++      self->best_settle_contrast = 0.0;
++    }
++
++  schedule_poll (self);
++}
++
++static void
++poll_timer_cb (FpDevice *device, gpointer user_data)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++  const guint8 p[] = { 0x01, 0x00 };
++
++  (void) user_data;
++  /* fpi_device_add_timeout() returns a borrowed GSource; do not unref it. */
++  self->poll_source = NULL;
++
++  if (fpi_device_action_is_cancelled (device))
++    {
++      finish_action_with_sleep (self, g_error_new_literal (G_IO_ERROR,
++                                                           G_IO_ERROR_CANCELLED,
++                                                           "Cancelled"));
++      return;
++    }
++
++  send_cmd (self, G5301_CMD_GET_IMAGE, p, sizeof (p), TRUE, FALSE,
++            G5301_IMG_TIMEOUT_MS, poll_image_cb);
++}
++
++static void
++schedule_poll (FpiDeviceGoodix5301 *self)
++{
++  clear_poll_source (self);
++  self->poll_source = fpi_device_add_timeout (FP_DEVICE (self),
++                                              G5301_POLL_INTERVAL_MS,
++                                              poll_timer_cb,
++                                              NULL, NULL);
++}
++
++static void
++begin_scan_action (FpDevice *device, G5301ActiveAction action)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++
++  self->active_action = action;
++  self->scan_state = G5301_SCAN_WAIT_FINGER_ON;
++  self->settle_count = 0;
++  self->discard_first = TRUE;
++  self->best_settle_contrast = 0.0;
++  self->captured_contrast = 0.0;
++  self->crc_errors = 0;
++  self->enroll_stage = 0;
++  g_ptr_array_set_size (self->enroll_templates, 0);
++
++  schedule_poll (self);
++}
++
++static void
++dev_enroll (FpDevice *device)
++{
++  begin_scan_action (device, G5301_ACTION_ENROLL);
++}
++
++static void
++dev_verify (FpDevice *device)
++{
++  begin_scan_action (device, G5301_ACTION_VERIFY);
++}
++
++static void
++dev_identify (FpDevice *device)
++{
++  begin_scan_action (device, G5301_ACTION_IDENTIFY);
++}
++
++static void
++dev_capture (FpDevice *device)
++{
++  begin_scan_action (device, G5301_ACTION_CAPTURE);
++}
++
++static void
++dev_cancel (FpDevice *device)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
++
++  if (self->poll_source != NULL)
++    {
++      clear_poll_source (self);
++      if (!self->in_flight && self->active_action != G5301_ACTION_NONE)
++        finish_action_with_sleep (self, g_error_new_literal (G_IO_ERROR,
++                                                             G_IO_ERROR_CANCELLED,
++                                                             "Cancelled"));
++    }
++}
++
++/* ---------------- GObject boilerplate ---------------- */
++
++static void
++fpi_device_goodix5301_finalize (GObject *object)
++{
++  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (object);
++
++  clear_poll_source (self);
++  g5301_reassembler_clear (&self->reassembler);
++  g_clear_pointer (&self->rx_msg, g_byte_array_unref);
++  g_clear_pointer (&self->cmd_tx_packets, g_byte_array_unref);
++  g_clear_pointer (&self->enroll_templates, g_ptr_array_unref);
++  g_clear_pointer (&self->best_frame, g_free);
++
++  G_OBJECT_CLASS (fpi_device_goodix5301_parent_class)->finalize (object);
++}
++
++static void
++fpi_device_goodix5301_init (FpiDeviceGoodix5301 *self)
++{
++  g5301_reassembler_init (&self->reassembler);
++  self->rx_msg = g_byte_array_new ();
++  self->cmd_tx_packets = g_byte_array_new ();
++  self->enroll_templates = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
++  self->best_frame = g_new0 (guint16, G5301_IMG_PIXELS);
++}
++
++static void
++fpi_device_goodix5301_class_init (FpiDeviceGoodix5301Class *klass)
++{
++  GObjectClass *object_class = G_OBJECT_CLASS (klass);
++  FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
++
++  object_class->finalize = fpi_device_goodix5301_finalize;
++
++  dev_class->id = "goodix5301";
++  dev_class->full_name = "Goodix 27c6:5301 (Milan F / GF3208)";
++  dev_class->type = FP_DEVICE_TYPE_USB;
++  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++  dev_class->id_table = id_table;
++  dev_class->nr_enroll_stages = G5301_ENROLL_STAGES;
++  dev_class->temp_hot_seconds = -1;
++
++  dev_class->open = dev_open;
++  dev_class->close = dev_close;
++  dev_class->enroll = dev_enroll;
++  dev_class->verify = dev_verify;
++  dev_class->identify = dev_identify;
++  dev_class->capture = dev_capture;
++  dev_class->cancel = dev_cancel;
++
++  fpi_device_class_auto_initialize_features (dev_class);
++}
+diff --git a/libfprint/drivers/goodix5301/goodix5301.h b/libfprint/drivers/goodix5301/goodix5301.h
+new file mode 100644
+index 0000000..3c0278d
+--- /dev/null
++++ b/libfprint/drivers/goodix5301/goodix5301.h
+@@ -0,0 +1,32 @@
++/*
++ * Goodix 27c6:5301 ("Milan F" / GF3208) fingerprint driver for libfprint.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include "fpi-device.h"
++
++G_BEGIN_DECLS
++
++#define FPI_TYPE_DEVICE_GOODIX5301 (fpi_device_goodix5301_get_type ())
++G_DECLARE_FINAL_TYPE (FpiDeviceGoodix5301,
++                      fpi_device_goodix5301,
++                      FPI,
++                      DEVICE_GOODIX5301,
++                      FpDevice)
++
++G_END_DECLS
+diff --git a/libfprint/drivers/goodix5301/goodix5301_proto.c b/libfprint/drivers/goodix5301/goodix5301_proto.c
+new file mode 100644
+index 0000000..41f7a4f
+--- /dev/null
++++ b/libfprint/drivers/goodix5301/goodix5301_proto.c
+@@ -0,0 +1,631 @@
++/*
++ * Protocol codec for the Goodix 27c6:5301 ("Milan F" / GF3208) reader.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "goodix5301_proto.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++/* 254-byte base hardware register configuration table for chip ID 0x2202. */
++static const guint8 g5301_base_config_2202[G5301_CONFIG_BODY_LEN] = {
++  0x08, 0x11, 0x54, 0x65, 0x24, 0x89, 0x24, 0xAD, 0x1C, 0xC9, 0x1C, 0xE5,
++  0x04, 0xE9, 0x04, 0xED, 0x13, 0xBA, 0x00, 0x01, 0x00, 0xCA, 0x00, 0x07,
++  0x00, 0x84, 0x00, 0x80, 0x81, 0x86, 0x00, 0x80, 0x8C, 0x88, 0x00, 0x80,
++  0x97, 0x8A, 0x00, 0x80, 0xB0, 0x8C, 0x00, 0x80, 0x86, 0x8E, 0x00, 0x80,
++  0x8C, 0x90, 0x00, 0x80, 0xA0, 0x92, 0x00, 0x80, 0xB3, 0x94, 0x00, 0x80,
++  0x84, 0x96, 0x00, 0x80, 0x88, 0x98, 0x00, 0x80, 0xA0, 0x9A, 0x00, 0x80,
++  0xB8, 0x56, 0x00, 0x08, 0x28, 0x58, 0x00, 0x48, 0x00, 0x70, 0x00, 0x01,
++  0x00, 0x72, 0x00, 0x78, 0x56, 0x74, 0x00, 0x34, 0x12, 0x26, 0x00, 0x00,
++  0x12, 0xD0, 0x00, 0x00, 0x00, 0x20, 0x01, 0x02, 0x04, 0x20, 0x00, 0x10,
++  0x40, 0x22, 0x00, 0x01, 0x20, 0x24, 0x00, 0x32, 0x00, 0x80, 0x00, 0x01,
++  0x04, 0x5C, 0x00, 0x80, 0x00, 0x28, 0x02, 0x00, 0x00, 0x2A, 0x02, 0x00,
++  0x00, 0x82, 0x00, 0x80, 0x15, 0x20, 0x01, 0x82, 0x04, 0x20, 0x00, 0x10,
++  0x40, 0x22, 0x00, 0x01, 0x20, 0x24, 0x00, 0x14, 0x00, 0x80, 0x00, 0x01,
++  0x04, 0x5C, 0x00, 0x00, 0x01, 0x28, 0x02, 0x00, 0x00, 0x2A, 0x02, 0x00,
++  0x00, 0x82, 0x00, 0x80, 0x15, 0x20, 0x01, 0x08, 0x04, 0x22, 0x00, 0x10,
++  0x08, 0x80, 0x00, 0x01, 0x00, 0x5C, 0x00, 0x80, 0x00, 0x28, 0x02, 0x00,
++  0x00, 0x2A, 0x02, 0x00, 0x00, 0x82, 0x00, 0x80, 0x15, 0x20, 0x01, 0x08,
++  0x04, 0x5C, 0x00, 0x80, 0x00, 0x50, 0x00, 0x01, 0x05, 0x52, 0x00, 0x08,
++  0x00, 0x54, 0x00, 0x10, 0x01, 0x28, 0x02, 0x00, 0x00, 0x2A, 0x02, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00,
++};
++
++static inline guint16
++read_le16 (const guint8 *p)
++{
++  return (guint16) p[0] | ((guint16) p[1] << 8);
++}
++
++static inline void
++write_le16 (guint8 *p, guint16 v)
++{
++  p[0] = (guint8) (v & 0xFFu);
++  p[1] = (guint8) ((v >> 8) & 0xFFu);
++}
++
++gboolean
++g5301_cmd_is_allowed (guint8 cmd)
++{
++  switch (cmd)
++    {
++    case G5301_CMD_NOP:
++    case G5301_CMD_GET_IMAGE:
++    case G5301_CMD_SLEEP:
++    case G5301_CMD_READ_REG:
++    case G5301_CMD_UPLOAD_CONFIG:
++    case G5301_CMD_RESET:
++    case G5301_CMD_READ_OTP:
++    case G5301_CMD_FIRMWARE_VERSION:
++      return TRUE;
++
++    default:
++      return FALSE;
++    }
++}
++
++guint8
++g5301_compute_checksum (const guint8 *data, gsize len)
++{
++  guint32 sum = 0;
++
++  for (gsize i = 0; i < len; i++)
++    sum += data[i];
++  return (guint8) ((G5301_CHECKSUM_SEED - sum) & 0xFFu);
++}
++
++gboolean
++g5301_verify_checksum (const guint8 *frame, gsize len)
++{
++  if (frame == NULL || len < 4)
++    return FALSE;
++  if (frame[len - 1] == G5301_NO_CHECKSUM)
++    return TRUE;
++  return frame[len - 1] == g5301_compute_checksum (frame, len - 1);
++}
++
++gboolean
++g5301_encode_message (guint8        cmd,
++                      const guint8 *payload,
++                      gsize         payload_len,
++                      gboolean      use_checksum,
++                      GByteArray   *out)
++{
++  guint8 hdr[3];
++  guint8 cksum;
++
++  if (!g5301_cmd_is_allowed (cmd) || out == NULL)
++    return FALSE;
++  if (payload_len > 0 && payload == NULL)
++    return FALSE;
++  if (payload_len + 1 > 0xFFFFu)
++    return FALSE;
++
++  g_byte_array_set_size (out, 0);
++  hdr[0] = cmd;
++  write_le16 (&hdr[1], (guint16) (payload_len + 1));
++  g_byte_array_append (out, hdr, 3);
++  if (payload_len > 0)
++    g_byte_array_append (out, payload, (guint) payload_len);
++  cksum = use_checksum ? g5301_compute_checksum (out->data, out->len)
++                       : G5301_NO_CHECKSUM;
++  g_byte_array_append (out, &cksum, 1);
++  return TRUE;
++}
++
++gboolean
++g5301_decode_message (const guint8  *frame,
++                      gsize          frame_len,
++                      gboolean       check_checksum,
++                      guint8        *out_cmd,
++                      const guint8 **out_payload,
++                      gsize         *out_payload_len)
++{
++  guint16 size;
++  gsize expected_len;
++
++  if (frame == NULL || frame_len < 4)
++    return FALSE;
++
++  size = read_le16 (&frame[1]);
++  if (size < 1)
++    return FALSE;
++
++  expected_len = 3u + (gsize) size;
++  if (frame_len < expected_len)
++    return FALSE;
++
++  if (check_checksum && !g5301_verify_checksum (frame, expected_len))
++    return FALSE;
++
++  if (out_cmd != NULL)
++    *out_cmd = frame[0];
++  if (out_payload != NULL)
++    *out_payload = frame + 3;
++  if (out_payload_len != NULL)
++    *out_payload_len = (gsize) (size - 1);
++  return TRUE;
++}
++
++gboolean
++g5301_packetize (const guint8 *msg, gsize msg_len, GByteArray *out_packets)
++{
++  guint8 pkt[G5301_PKT_SIZE];
++  guint8 cont_hdr;
++  gsize offset;
++  gsize chunk;
++
++  if (msg == NULL || msg_len == 0 || out_packets == NULL)
++    return FALSE;
++
++  g_byte_array_set_size (out_packets, 0);
++
++  memset (pkt, 0, sizeof (pkt));
++  chunk = msg_len < G5301_PKT_SIZE ? msg_len : G5301_PKT_SIZE;
++  memcpy (pkt, msg, chunk);
++  g_byte_array_append (out_packets, pkt, G5301_PKT_SIZE);
++
++  offset = chunk;
++  cont_hdr = (guint8) (msg[0] | 0x01u);
++  while (offset < msg_len)
++    {
++      memset (pkt, 0, sizeof (pkt));
++      pkt[0] = cont_hdr;
++      chunk = msg_len - offset;
++      if (chunk > G5301_PKT_SIZE - 1)
++        chunk = G5301_PKT_SIZE - 1;
++      memcpy (pkt + 1, msg + offset, chunk);
++      g_byte_array_append (out_packets, pkt, G5301_PKT_SIZE);
++      offset += chunk;
++    }
++
++  return TRUE;
++}
++
++void
++g5301_reassembler_init (G5301Reassembler *r)
++{
++  r->active = FALSE;
++  r->cmd = 0;
++  r->expected_len = 0;
++  r->buf = g_byte_array_new ();
++}
++
++void
++g5301_reassembler_reset (G5301Reassembler *r)
++{
++  r->active = FALSE;
++  r->cmd = 0;
++  r->expected_len = 0;
++  if (r->buf != NULL)
++    g_byte_array_set_size (r->buf, 0);
++}
++
++void
++g5301_reassembler_clear (G5301Reassembler *r)
++{
++  g_clear_pointer (&r->buf, g_byte_array_unref);
++  r->active = FALSE;
++  r->cmd = 0;
++  r->expected_len = 0;
++}
++
++gint
++g5301_reassembler_feed (G5301Reassembler *r,
++                        const guint8     *packet,
++                        gsize             packet_len,
++                        GByteArray       *out_msg)
++{
++  if (r == NULL || r->buf == NULL || packet == NULL || packet_len != G5301_PKT_SIZE)
++    return -1;
++
++  if (!r->active)
++    {
++      guint16 size = read_le16 (&packet[1]);
++
++      if (size < 1)
++        return -1;
++      r->cmd = packet[0];
++      r->expected_len = 3u + (gsize) size;
++      r->active = TRUE;
++      g_byte_array_set_size (r->buf, 0);
++      g_byte_array_append (r->buf, packet, G5301_PKT_SIZE);
++    }
++  else
++    {
++      if (packet[0] != (guint8) (r->cmd | 0x01u))
++        {
++          g5301_reassembler_reset (r);
++          return -1;
++        }
++      g_byte_array_append (r->buf, packet + 1, G5301_PKT_SIZE - 1);
++    }
++
++  if (r->buf->len >= r->expected_len)
++    {
++      if (out_msg != NULL)
++        {
++          g_byte_array_set_size (out_msg, 0);
++          g_byte_array_append (out_msg, r->buf->data, (guint) r->expected_len);
++        }
++      g5301_reassembler_reset (r);
++      return 1;
++    }
++
++  return 0;
++}
++
++gboolean
++g5301_parse_ack (const guint8 *payload,
++                 gsize         payload_len,
++                 guint8       *out_acked_cmd,
++                 guint8       *out_flags)
++{
++  if (payload == NULL || payload_len < 2)
++    return FALSE;
++  if (out_acked_cmd != NULL)
++    *out_acked_cmd = payload[0];
++  if (out_flags != NULL)
++    *out_flags = payload[1];
++  return TRUE;
++}
++
++gboolean
++g5301_parse_chip_id (const guint8 *reg_bytes, gsize len, guint32 *out_chip_id)
++{
++  guint8 swapped[4];
++
++  if (reg_bytes == NULL || len < 4 || out_chip_id == NULL)
++    return FALSE;
++
++  swapped[0] = reg_bytes[1];
++  swapped[1] = reg_bytes[0];
++  swapped[2] = reg_bytes[3];
++  swapped[3] = reg_bytes[2];
++  *out_chip_id = (guint32) swapped[1] |
++                 ((guint32) swapped[2] << 8) |
++                 ((guint32) swapped[3] << 16);
++  return TRUE;
++}
++
++gboolean
++g5301_parse_otp_calibration (const guint8 *otp,
++                             gsize         otp_len,
++                             guint16      *out_tcode,
++                             guint8       *out_diff)
++{
++  guint8 val;
++  guint8 inv;
++  guint16 tcode;
++  guint32 diff;
++
++  if (otp == NULL || otp_len < 0x18)
++    return FALSE;
++  val = otp[0x16];
++  inv = otp[0x17];
++  if (val == 0 || (guint16) val + (guint16) inv != 0xFFu)
++    return FALSE;
++
++  tcode = (guint16) (((val >> 4) + 1) * 16);
++  diff = (((((guint32) (val & 0x0Fu) + 2u) * 0x6400u) / tcode) / 3u) >> 4;
++  if (out_tcode != NULL)
++    *out_tcode = tcode;
++  if (out_diff != NULL)
++    *out_diff = (guint8) (diff & 0xFFu);
++  return TRUE;
++}
++
++static void
++patch_section_tag (guint8   cfg[G5301_CONFIG_LEN],
++                   guint8   offset,
++                   guint8   size,
++                   guint16  tag,
++                   guint16  value,
++                   gboolean high_byte_only)
++{
++  gsize end;
++
++  if ((gsize) offset + (gsize) size > G5301_CONFIG_BODY_LEN)
++    return;
++  end = (gsize) offset + (gsize) size;
++  for (gsize pos = offset; pos + 3 < end; pos += 4)
++    {
++      if (read_le16 (&cfg[pos]) == tag)
++        {
++          if (high_byte_only)
++            cfg[pos + 3] = (guint8) (value & 0xFFu);
++          else
++            write_le16 (&cfg[pos + 2], value);
++        }
++    }
++}
++
++void
++g5301_build_config (const guint8 *otp,
++                    gsize         otp_len,
++                    guint8        out_cfg[G5301_CONFIG_LEN])
++{
++  guint16 tcode = 0;
++  guint8 diff = 0;
++  guint32 total = 0xA5A5u;
++  guint16 cksum;
++
++  memcpy (out_cfg, g5301_base_config_2202, G5301_CONFIG_BODY_LEN);
++  out_cfg[G5301_CONFIG_BODY_LEN] = 0;
++  out_cfg[G5301_CONFIG_BODY_LEN + 1] = 0;
++
++  if (otp != NULL && g5301_parse_otp_calibration (otp, otp_len, &tcode, &diff))
++    {
++      patch_section_tag (out_cfg, out_cfg[9], out_cfg[10], 0x005Cu, tcode, FALSE);
++      patch_section_tag (out_cfg, out_cfg[5], out_cfg[6], 0x0082u, diff, TRUE);
++    }
++
++  for (gsize pos = 0; pos < G5301_CONFIG_BODY_LEN; pos += 2)
++    total += read_le16 (&out_cfg[pos]);
++
++  cksum = (guint16) ((0u - total) & 0xFFFFu);
++  write_le16 (&out_cfg[G5301_CONFIG_BODY_LEN], cksum);
++}
++
++gboolean
++g5301_verify_config_checksum (const guint8 cfg[G5301_CONFIG_LEN])
++{
++  guint32 total = 0xA5A5u;
++
++  for (gsize pos = 0; pos < G5301_CONFIG_LEN; pos += 2)
++    total += read_le16 (&cfg[pos]);
++  return (total & 0xFFFFu) == 0u;
++}
++
++guint32
++g5301_crc32_mpeg2 (const guint8 *data, gsize len)
++{
++  guint32 crc = 0xFFFFFFFFu;
++
++  for (gsize i = 0; i < len; i++)
++    {
++      crc ^= ((guint32) data[i]) << 24;
++      for (int bit = 0; bit < 8; bit++)
++        {
++          if (crc & 0x80000000u)
++            crc = (crc << 1) ^ 0x04C11DB7u;
++          else
++            crc <<= 1;
++        }
++    }
++  return crc;
++}
++
++gboolean
++g5301_check_image_crc (const guint8 *payload,
++                       gsize         payload_len,
++                       guint32      *out_calc_crc,
++                       guint32      *out_stored_crc)
++{
++  const guint8 *raw_pixels;
++  const guint8 *raw_crc;
++  guint32 calc;
++  guint32 stored;
++
++  if (payload == NULL || payload_len != G5301_IMG_PAYLOAD_BYTES)
++    return FALSE;
++
++  raw_pixels = payload + G5301_IMG_HEADER_BYTES;
++  raw_crc = raw_pixels + G5301_IMG_PACKED_BYTES;
++
++  calc = g5301_crc32_mpeg2 (raw_pixels, G5301_IMG_PACKED_BYTES);
++  stored = ((guint32) raw_crc[2] << 24) |
++           ((guint32) raw_crc[3] << 16) |
++           ((guint32) raw_crc[0] << 8) |
++           (guint32) raw_crc[1];
++
++  if (out_calc_crc != NULL)
++    *out_calc_crc = calc;
++  if (out_stored_crc != NULL)
++    *out_stored_crc = stored;
++  return calc == stored;
++}
++
++static guint16
++lfsr_next_word (guint32 *state)
++{
++  guint32 s = *state;
++  guint32 r9 = (s >> 1) ^ s;
++  guint32 out;
++
++  out = ((s >> 15) & 0x2000u) | (s & 0x1000000u);
++  out >>= 1;
++  out |= s & 0x20000u;
++  out >>= 2;
++  out |= s & 0x1000u;
++  out >>= 3;
++  out |= ((s >> 7) ^ s) & 0x80000u;
++  out >>= 1;
++  out |= ((s >> 15) ^ s) & 0x4000u;
++  out >>= 2;
++  out |= s & 0x2000u;
++  out >>= 1;
++  out |= ((s >> 14) ^ s) & 0x200u;
++  out >>= 1;
++  out |= r9 & 0x40u;
++  out |= s & 0x20u;
++  out >>= 1;
++  out |= ((s >> 16) ^ (s << 3)) & 0x4000u;
++  out |= ((s >> 9) ^ (s << 8)) & 0x800u;
++  out |= ((s >> 20) ^ (s << 1)) & 0x4u;
++  out |= ((s << 6) ^ (s >> 7)) & 0x100u;
++  out |= (s & 0x100u) << 7;
++  out |= s & 0x1u;
++
++  *state = ((((r9 >> 30) ^ (s >> 10) ^ s) & 1u) << 31) | (s >> 1);
++  return (guint16) (((out >> 8) & 0xFFu) | ((out & 0xFFu) << 8));
++}
++
++void
++g5301_descramble (guint8 *data, gsize len, guint32 seed)
++{
++  guint32 state = seed;
++
++  for (gsize i = 0; i + 1 < len; i += 2)
++    {
++      guint16 k = lfsr_next_word (&state);
++
++      data[i] ^= (guint8) (k & 0xFFu);
++      data[i + 1] ^= (guint8) ((k >> 8) & 0xFFu);
++    }
++}
++
++gboolean
++g5301_unpack_12bit (const guint8 *packed,
++                    gsize         packed_len,
++                    guint16      *out_pixels,
++                    gsize         max_pixels)
++{
++  gsize n_pixels;
++
++  if (packed == NULL || out_pixels == NULL || (packed_len % 6) != 0)
++    return FALSE;
++
++  n_pixels = (packed_len / 6) * 4;
++  if (n_pixels > max_pixels)
++    return FALSE;
++
++  for (gsize i = 0, p = 0; i < packed_len; i += 6, p += 4)
++    {
++      guint8 b0 = packed[i];
++      guint8 b1 = packed[i + 1];
++      guint8 b2 = packed[i + 2];
++      guint8 b3 = packed[i + 3];
++      guint8 b4 = packed[i + 4];
++      guint8 b5 = packed[i + 5];
++
++      out_pixels[p + 0] = (guint16) (((b0 & 0x0Fu) << 8) | b1);
++      out_pixels[p + 1] = (guint16) ((b3 << 4) | (b0 >> 4));
++      out_pixels[p + 2] = (guint16) (((b5 & 0x0Fu) << 8) | b2);
++      out_pixels[p + 3] = (guint16) ((b4 << 4) | (b5 >> 4));
++    }
++  return TRUE;
++}
++
++gboolean
++g5301_decode_image_payload (const guint8 *payload,
++                            gsize         payload_len,
++                            guint16       out_pixels[G5301_IMG_PIXELS],
++                            gboolean      check_crc)
++{
++  guint8 buf[G5301_IMG_PACKED_BYTES];
++
++  if (payload == NULL || payload_len != G5301_IMG_PAYLOAD_BYTES)
++    return FALSE;
++  if (check_crc && !g5301_check_image_crc (payload, payload_len, NULL, NULL))
++    return FALSE;
++
++  memcpy (buf, payload + G5301_IMG_HEADER_BYTES, G5301_IMG_PACKED_BYTES);
++  g5301_descramble (buf, sizeof (buf), G5301_SCRAMBLE_SEED);
++  return g5301_unpack_12bit (buf, sizeof (buf), out_pixels, G5301_IMG_PIXELS);
++}
++
++double
++g5301_frame_mean (const guint16 *pixels, gsize count)
++{
++  guint64 sum = 0;
++
++  if (pixels == NULL || count == 0)
++    return 0.0;
++  for (gsize i = 0; i < count; i++)
++    sum += pixels[i];
++  return (double) sum / (double) count;
++}
++
++double
++g5301_ridge_contrast (const guint16 *frame,
++                      const guint16 *background,
++                      gint           width,
++                      gint           height)
++{
++  gint64 total = 0;
++  gsize count = 0;
++
++  if (frame == NULL || background == NULL || width <= 1 || height <= 0)
++    return 0.0;
++
++  for (gint y = 0; y < height; y++)
++    {
++      gsize row = (gsize) y * (gsize) width;
++      gint32 prev = (gint32) background[row] - (gint32) frame[row];
++
++      for (gint x = 1; x < width; x++)
++        {
++          gint32 cur = (gint32) background[row + (gsize) x] -
++                       (gint32) frame[row + (gsize) x];
++          gint32 diff = cur - prev;
++
++          total += diff < 0 ? -diff : diff;
++          prev = cur;
++          count++;
++        }
++    }
++
++  return count > 0 ? (double) total / (double) count : 0.0;
++}
++
++void
++g5301_build_diff_image8 (const guint16 *background,
++                         const guint16 *frame,
++                         guint8        *out_img,
++                         gsize          count)
++{
++  gint32 lo = 0;
++  gint32 hi = 0;
++  gint32 span;
++
++  if (count == 0)
++    return;
++
++  lo = (gint32) background[0] - (gint32) frame[0];
++  hi = lo;
++  for (gsize i = 1; i < count; i++)
++    {
++      gint32 v = (gint32) background[i] - (gint32) frame[i];
++
++      if (v < lo)
++        lo = v;
++      if (v > hi)
++        hi = v;
++    }
++
++  span = hi - lo;
++  if (span <= 0)
++    {
++      memset (out_img, 0, count);
++      return;
++    }
++
++  for (gsize i = 0; i < count; i++)
++    {
++      gint32 v = (gint32) background[i] - (gint32) frame[i];
++      gint32 scaled = ((v - lo) * 255) / span;
++
++      if (scaled < 0)
++        scaled = 0;
++      else if (scaled > 255)
++        scaled = 255;
++      out_img[i] = (guint8) scaled;
++    }
++}
+diff --git a/libfprint/drivers/goodix5301/goodix5301_proto.h b/libfprint/drivers/goodix5301/goodix5301_proto.h
+new file mode 100644
+index 0000000..a7bc9a1
+--- /dev/null
++++ b/libfprint/drivers/goodix5301/goodix5301_proto.h
+@@ -0,0 +1,159 @@
++/*
++ * Protocol codec for the Goodix 27c6:5301 ("Milan F" / GF3208) reader.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include <glib.h>
++#include <stddef.h>
++#include <stdint.h>
++
++G_BEGIN_DECLS
++
++/* Allowlisted safe host-to-MCU commands (no flash/erase/key opcodes). */
++#define G5301_CMD_NOP              0x00
++#define G5301_CMD_GET_IMAGE        0x20
++#define G5301_CMD_SLEEP            0x60
++#define G5301_CMD_READ_REG         0x82
++#define G5301_CMD_UPLOAD_CONFIG    0x90
++#define G5301_CMD_RESET            0xA2
++#define G5301_CMD_READ_OTP         0xA6
++#define G5301_CMD_FIRMWARE_VERSION 0xA8
++#define G5301_CMD_ACK              0xB0
++
++#define G5301_PKT_SIZE             64
++#define G5301_CHECKSUM_SEED        0xAA
++#define G5301_NO_CHECKSUM          0x88
++
++#define G5301_ACK_FLAG_OK          0x01
++#define G5301_ACK_FLAG_NEED_CONFIG 0x02
++
++#define G5301_CHIP_ID_MILAN_F      0x2202
++#define G5301_CONFIG_BODY_LEN      254
++#define G5301_CONFIG_LEN           256
++
++#define G5301_IMG_WIDTH            108
++#define G5301_IMG_HEIGHT           88
++#define G5301_IMG_PIXELS           (G5301_IMG_WIDTH * G5301_IMG_HEIGHT)
++#define G5301_IMG_HEADER_BYTES     5
++#define G5301_IMG_PACKED_BYTES     ((G5301_IMG_PIXELS * 12) / 8)
++#define G5301_IMG_CRC_BYTES        4
++#define G5301_IMG_PAYLOAD_BYTES    (G5301_IMG_HEADER_BYTES + G5301_IMG_PACKED_BYTES + G5301_IMG_CRC_BYTES)
++
++#define G5301_SCRAMBLE_SEED        0x12345678u
++
++typedef struct
++{
++  gboolean active;
++  guint8   cmd;
++  gsize    expected_len;
++  GByteArray *buf;
++} G5301Reassembler;
++
++gboolean g5301_cmd_is_allowed (guint8 cmd);
++
++guint8   g5301_compute_checksum (const guint8 *data,
++                                 gsize         len);
++
++gboolean g5301_verify_checksum (const guint8 *frame,
++                                gsize         len);
++
++gboolean g5301_encode_message (guint8        cmd,
++                               const guint8 *payload,
++                               gsize         payload_len,
++                               gboolean      use_checksum,
++                               GByteArray   *out);
++
++gboolean g5301_decode_message (const guint8  *frame,
++                               gsize          frame_len,
++                               gboolean       check_checksum,
++                               guint8        *out_cmd,
++                               const guint8 **out_payload,
++                               gsize         *out_payload_len);
++
++gboolean g5301_packetize (const guint8 *msg,
++                          gsize         msg_len,
++                          GByteArray   *out_packets);
++
++void     g5301_reassembler_init (G5301Reassembler *r);
++void     g5301_reassembler_reset (G5301Reassembler *r);
++void     g5301_reassembler_clear (G5301Reassembler *r);
++
++/* Returns 1 when a complete message is ready in out_msg, 0 if more packets
++ * are needed, and -1 on framing error. */
++gint     g5301_reassembler_feed (G5301Reassembler *r,
++                                 const guint8     *packet,
++                                 gsize             packet_len,
++                                 GByteArray       *out_msg);
++
++gboolean g5301_parse_ack (const guint8 *payload,
++                          gsize         payload_len,
++                          guint8       *out_acked_cmd,
++                          guint8       *out_flags);
++
++gboolean g5301_parse_chip_id (const guint8 *reg_bytes,
++                              gsize         len,
++                              guint32      *out_chip_id);
++
++gboolean g5301_parse_otp_calibration (const guint8 *otp,
++                                      gsize         otp_len,
++                                      guint16      *out_tcode,
++                                      guint8       *out_diff);
++
++void     g5301_build_config (const guint8 *otp,
++                             gsize         otp_len,
++                             guint8        out_cfg[G5301_CONFIG_LEN]);
++
++gboolean g5301_verify_config_checksum (const guint8 cfg[G5301_CONFIG_LEN]);
++
++guint32  g5301_crc32_mpeg2 (const guint8 *data,
++                            gsize         len);
++
++/* Verifies the verified raw_data_vs_raw_swapped CRC-32/MPEG-2 image tail. */
++gboolean g5301_check_image_crc (const guint8 *payload,
++                                gsize         payload_len,
++                                guint32      *out_calc_crc,
++                                guint32      *out_stored_crc);
++
++void     g5301_descramble (guint8 *data,
++                           gsize   len,
++                           guint32 seed);
++
++gboolean g5301_unpack_12bit (const guint8 *packed,
++                             gsize         packed_len,
++                             guint16      *out_pixels,
++                             gsize         max_pixels);
++
++gboolean g5301_decode_image_payload (const guint8 *payload,
++                                     gsize         payload_len,
++                                     guint16       out_pixels[G5301_IMG_PIXELS],
++                                     gboolean      check_crc);
++
++double   g5301_frame_mean (const guint16 *pixels,
++                           gsize          count);
++
++double   g5301_ridge_contrast (const guint16 *frame,
++                               const guint16 *background,
++                               gint           width,
++                               gint           height);
++
++void     g5301_build_diff_image8 (const guint16 *background,
++                                  const guint16 *frame,
++                                  guint8        *out_img,
++                                  gsize          count);
++
++G_END_DECLS
+diff --git a/libfprint/drivers/goodix5301/goodix5301_sigfm.cpp b/libfprint/drivers/goodix5301/goodix5301_sigfm.cpp
+new file mode 100644
+index 0000000..dc682d4
+--- /dev/null
++++ b/libfprint/drivers/goodix5301/goodix5301_sigfm.cpp
+@@ -0,0 +1,402 @@
++/*
++ * SIGFM (SIFT + geometric consistency) matcher for Goodix 27c6:5301.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "goodix5301_sigfm.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <set>
++#include <utility>
++#include <vector>
++
++#include <opencv2/core.hpp>
++#include <opencv2/features2d.hpp>
++#include <opencv2/imgproc.hpp>
++
++struct G5301SigfmTemplate
++{
++  std::vector<cv::Point2f> points;
++  std::vector<uint8_t>     descriptors; /* points.size() * 128 */
++};
++
++namespace {
++
++constexpr size_t kMaxMatches = 64;
++constexpr float  kLoweRatio = 0.78f;
++constexpr float  kMinPairDist = 3.0f;
++constexpr float  kMinDistRatio = 0.88f;
++constexpr double kAngleTolRad = 0.18;
++constexpr int    kNumAngleBins = 36;
++constexpr double kPi = 3.14159265358979323846;
++
++static inline uint32_t
++read_le32 (const uint8_t *p)
++{
++  return (uint32_t) p[0] |
++         ((uint32_t) p[1] << 8) |
++         ((uint32_t) p[2] << 16) |
++         ((uint32_t) p[3] << 24);
++}
++
++static inline void
++write_le32 (uint8_t *p, uint32_t v)
++{
++  p[0] = (uint8_t) (v & 0xFFu);
++  p[1] = (uint8_t) ((v >> 8) & 0xFFu);
++  p[2] = (uint8_t) ((v >> 16) & 0xFFu);
++  p[3] = (uint8_t) ((v >> 24) & 0xFFu);
++}
++
++static inline double
++wrap_pi (double a)
++{
++  while (a > kPi)
++    a -= 2.0 * kPi;
++  while (a < -kPi)
++    a += 2.0 * kPi;
++  return a;
++}
++
++static inline cv::Mat
++descriptors_to_float (const G5301SigfmTemplate *tpl)
++{
++  const int rows = static_cast<int> (tpl->points.size ());
++  cv::Mat desc (rows, static_cast<int> (G5301_SIGFM_DESC_LEN), CV_32F);
++
++  for (int r = 0; r < rows; r++)
++    {
++      float *dst = desc.ptr<float> (r);
++      const uint8_t *src = &tpl->descriptors[static_cast<size_t> (r) * G5301_SIGFM_DESC_LEN];
++
++      for (size_t c = 0; c < G5301_SIGFM_DESC_LEN; c++)
++        dst[c] = static_cast<float> (src[c]);
++    }
++  return desc;
++}
++
++} /* namespace */
++
++extern "C" G5301SigfmTemplate *
++g5301_sigfm_extract (const uint8_t *img, int width, int height)
++{
++  if (img == nullptr || width <= 8 || height <= 8 || width > 2048 || height > 2048)
++    return nullptr;
++
++  try
++    {
++      cv::Mat raw (height, width, CV_8UC1, const_cast<uint8_t *> (img));
++      cv::Mat enhanced;
++      cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE (2.0, cv::Size (8, 8));
++      clahe->apply (raw, enhanced);
++
++      cv::Ptr<cv::SIFT> sift = cv::SIFT::create (static_cast<int> (G5301_SIGFM_MAX_KEYPOINTS));
++      std::vector<cv::KeyPoint> kps;
++      cv::Mat desc;
++      sift->detectAndCompute (enhanced, cv::noArray (), kps, desc);
++
++      if (kps.size () < G5301_SIGFM_MIN_KEYPOINTS || desc.empty () ||
++          desc.cols != static_cast<int> (G5301_SIGFM_DESC_LEN) ||
++          desc.rows != static_cast<int> (kps.size ()))
++        return nullptr;
++
++      std::vector<size_t> order (kps.size ());
++      for (size_t i = 0; i < kps.size (); i++)
++        order[i] = i;
++
++      if (order.size () > G5301_SIGFM_MAX_KEYPOINTS)
++        {
++          std::partial_sort (order.begin (),
++                             order.begin () + G5301_SIGFM_MAX_KEYPOINTS,
++                             order.end (),
++                             [&kps](size_t lhs, size_t rhs) {
++                               return kps[lhs].response > kps[rhs].response;
++                             });
++          order.resize (G5301_SIGFM_MAX_KEYPOINTS);
++        }
++
++      auto *tpl = new G5301SigfmTemplate ();
++      tpl->points.reserve (order.size ());
++      tpl->descriptors.reserve (order.size () * G5301_SIGFM_DESC_LEN);
++
++      for (size_t idx : order)
++        {
++          tpl->points.push_back (kps[idx].pt);
++          const float *row = desc.ptr<float> (static_cast<int> (idx));
++          for (size_t c = 0; c < G5301_SIGFM_DESC_LEN; c++)
++            {
++              long v = std::lround (row[c]);
++
++              if (v < 0)
++                v = 0;
++              else if (v > 255)
++                v = 255;
++              tpl->descriptors.push_back (static_cast<uint8_t> (v));
++            }
++        }
++
++      return tpl;
++    }
++  catch (...)
++    {
++      return nullptr;
++    }
++}
++
++extern "C" void
++g5301_sigfm_free (G5301SigfmTemplate *tpl)
++{
++  delete tpl;
++}
++
++extern "C" uint32_t
++g5301_sigfm_keypoint_count (const G5301SigfmTemplate *tpl)
++{
++  if (tpl == nullptr)
++    return 0;
++  return static_cast<uint32_t> (tpl->points.size ());
++}
++
++extern "C" uint8_t *
++g5301_sigfm_serialize (const G5301SigfmTemplate *tpl, size_t *out_len)
++{
++  if (tpl == nullptr || out_len == nullptr)
++    return nullptr;
++
++  try
++    {
++      const size_t count = tpl->points.size ();
++
++      if (count == 0 || count > G5301_SIGFM_MAX_KEYPOINTS ||
++          tpl->descriptors.size () != count * G5301_SIGFM_DESC_LEN)
++        return nullptr;
++
++      const size_t total = 8u + count * (8u + G5301_SIGFM_DESC_LEN);
++      auto *buf = static_cast<uint8_t *> (std::malloc (total));
++      if (buf == nullptr)
++        return nullptr;
++
++      std::memcpy (buf, G5301_SIGFM_MAGIC, 4);
++      write_le32 (buf + 4, static_cast<uint32_t> (count));
++
++      size_t off = 8;
++      for (size_t i = 0; i < count; i++)
++        {
++          uint32_t xb = 0;
++          uint32_t yb = 0;
++
++          std::memcpy (&xb, &tpl->points[i].x, sizeof (xb));
++          std::memcpy (&yb, &tpl->points[i].y, sizeof (yb));
++          write_le32 (buf + off, xb);
++          write_le32 (buf + off + 4, yb);
++          off += 8;
++        }
++
++      std::memcpy (buf + off, tpl->descriptors.data (), count * G5301_SIGFM_DESC_LEN);
++      *out_len = total;
++      return buf;
++    }
++  catch (...)
++    {
++      return nullptr;
++    }
++}
++
++extern "C" G5301SigfmTemplate *
++g5301_sigfm_deserialize (const uint8_t *buf, size_t len)
++{
++  if (buf == nullptr || len < 8u)
++    return nullptr;
++  if (std::memcmp (buf, G5301_SIGFM_MAGIC, 4) != 0)
++    return nullptr;
++
++  const uint32_t count = read_le32 (buf + 4);
++  if (count == 0 || count > G5301_SIGFM_MAX_KEYPOINTS)
++    return nullptr;
++
++  const size_t expected = 8u + static_cast<size_t> (count) * (8u + G5301_SIGFM_DESC_LEN);
++  if (len != expected)
++    return nullptr;
++
++  try
++    {
++      auto *tpl = new G5301SigfmTemplate ();
++      tpl->points.reserve (count);
++      tpl->descriptors.resize (static_cast<size_t> (count) * G5301_SIGFM_DESC_LEN);
++
++      size_t off = 8;
++      for (uint32_t i = 0; i < count; i++)
++        {
++          uint32_t xb = read_le32 (buf + off);
++          uint32_t yb = read_le32 (buf + off + 4);
++          float x = 0.0f;
++          float y = 0.0f;
++
++          std::memcpy (&x, &xb, sizeof (x));
++          std::memcpy (&y, &yb, sizeof (y));
++          if (!std::isfinite (x) || !std::isfinite (y) ||
++              x < -1.0f || x > 2048.0f || y < -1.0f || y > 2048.0f)
++            {
++              delete tpl;
++              return nullptr;
++            }
++          tpl->points.emplace_back (x, y);
++          off += 8;
++        }
++
++      std::memcpy (tpl->descriptors.data (),
++                   buf + off,
++                   static_cast<size_t> (count) * G5301_SIGFM_DESC_LEN);
++      return tpl;
++    }
++  catch (...)
++    {
++      return nullptr;
++    }
++}
++
++extern "C" int
++g5301_sigfm_match (const G5301SigfmTemplate *a, const G5301SigfmTemplate *b)
++{
++  if (a == nullptr || b == nullptr)
++    return 0;
++  if (a->points.size () < 2 || b->points.size () < 2)
++    return 0;
++
++  try
++    {
++      cv::Mat desc_a = descriptors_to_float (a);
++      cv::Mat desc_b = descriptors_to_float (b);
++      cv::BFMatcher matcher (cv::NORM_L2);
++      std::vector<std::vector<cv::DMatch>> knn;
++      matcher.knnMatch (desc_a, desc_b, knn, 2);
++
++      std::vector<cv::DMatch> good;
++      std::set<std::pair<int, int>> seen;
++      for (const auto &pair : knn)
++        {
++          if (pair.size () < 2)
++            continue;
++          const cv::DMatch &m1 = pair[0];
++          const cv::DMatch &m2 = pair[1];
++          if (m1.distance < kLoweRatio * m2.distance)
++            {
++              auto key = std::make_pair (m1.queryIdx, m1.trainIdx);
++              if (seen.insert (key).second)
++                good.push_back (m1);
++            }
++        }
++
++      if (good.size () < 2)
++        return 0;
++
++      std::sort (good.begin (), good.end (), [](const cv::DMatch &l, const cv::DMatch &r) {
++        return l.distance < r.distance;
++      });
++      if (good.size () > kMaxMatches)
++        good.resize (kMaxMatches);
++
++      /* Deduplicate matches that share the exact same train or query coordinates. */
++      std::vector<cv::DMatch> unique;
++      unique.reserve (good.size ());
++      for (const auto &m : good)
++        {
++          bool dup = false;
++          const cv::Point2f &pa = a->points[static_cast<size_t> (m.queryIdx)];
++          const cv::Point2f &pb = b->points[static_cast<size_t> (m.trainIdx)];
++
++          for (const auto &u : unique)
++            {
++              const cv::Point2f &ua = a->points[static_cast<size_t> (u.queryIdx)];
++              const cv::Point2f &ub = b->points[static_cast<size_t> (u.trainIdx)];
++
++              if (cv::norm (pa - ua) < 0.5f && cv::norm (pb - ub) < 0.5f)
++                {
++                  dup = true;
++                  break;
++                }
++            }
++          if (!dup)
++            unique.push_back (m);
++        }
++
++      if (unique.size () < 2)
++        return 0;
++
++      /* Collect pairwise rotation deltas for length-consistent match pairs. */
++      std::vector<double> deltas;
++      const size_t n = unique.size ();
++      deltas.reserve ((n * (n - 1)) / 2);
++
++      for (size_t i = 0; i < n; i++)
++        {
++          const cv::Point2f &a1 = a->points[static_cast<size_t> (unique[i].queryIdx)];
++          const cv::Point2f &b1 = b->points[static_cast<size_t> (unique[i].trainIdx)];
++
++          for (size_t j = i + 1; j < n; j++)
++            {
++              const cv::Point2f &a2 = a->points[static_cast<size_t> (unique[j].queryIdx)];
++              const cv::Point2f &b2 = b->points[static_cast<size_t> (unique[j].trainIdx)];
++
++              const cv::Point2f va = a2 - a1;
++              const cv::Point2f vb = b2 - b1;
++              const float da = std::hypot (va.x, va.y);
++              const float db = std::hypot (vb.x, vb.y);
++
++              if (da < kMinPairDist || db < kMinPairDist)
++                continue;
++              const float ratio = std::min (da, db) / std::max (da, db);
++              if (ratio <= kMinDistRatio)
++                continue;
++
++              const double ang_a = std::atan2 (static_cast<double> (va.y), static_cast<double> (va.x));
++              const double ang_b = std::atan2 (static_cast<double> (vb.y), static_cast<double> (vb.x));
++              deltas.push_back (wrap_pi (ang_b - ang_a));
++            }
++        }
++
++      if (deltas.empty ())
++        return 0;
++
++      /* Find the largest rotation-consistent cluster across 36 reference angles. */
++      uint64_t best = 0;
++      for (int bin = 0; bin < kNumAngleBins; bin++)
++        {
++          const double ref = -kPi + (2.0 * kPi * bin) / kNumAngleBins;
++          uint64_t count = 0;
++
++          for (double d : deltas)
++            {
++              if (std::fabs (wrap_pi (d - ref)) <= kAngleTolRad)
++                count++;
++            }
++          if (count > best)
++            best = count;
++        }
++
++      if (best > static_cast<uint64_t> (std::numeric_limits<int>::max ()))
++        return std::numeric_limits<int>::max ();
++      return static_cast<int> (best);
++    }
++  catch (...)
++    {
++      return 0;
++    }
++}
+diff --git a/libfprint/drivers/goodix5301/goodix5301_sigfm.h b/libfprint/drivers/goodix5301/goodix5301_sigfm.h
+new file mode 100644
+index 0000000..6f8e248
+--- /dev/null
++++ b/libfprint/drivers/goodix5301/goodix5301_sigfm.h
+@@ -0,0 +1,55 @@
++/*
++ * SIGFM (SIFT + geometric consistency) matcher for Goodix 27c6:5301.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define G5301_SIGFM_MAGIC           "G5S1"
++#define G5301_SIGFM_MAX_KEYPOINTS   512u
++#define G5301_SIGFM_MIN_KEYPOINTS   15u
++#define G5301_SIGFM_DESC_LEN        128u
++#define G5301_SIGFM_DEFAULT_THRESH  25
++
++typedef struct G5301SigfmTemplate G5301SigfmTemplate;
++
++G5301SigfmTemplate *g5301_sigfm_extract (const uint8_t *img,
++                                         int            width,
++                                         int            height);
++
++void                g5301_sigfm_free (G5301SigfmTemplate *tpl);
++
++uint32_t            g5301_sigfm_keypoint_count (const G5301SigfmTemplate *tpl);
++
++uint8_t            *g5301_sigfm_serialize (const G5301SigfmTemplate *tpl,
++                                           size_t                   *out_len);
++
++G5301SigfmTemplate *g5301_sigfm_deserialize (const uint8_t *buf,
++                                             size_t         len);
++
++int                 g5301_sigfm_match (const G5301SigfmTemplate *a,
++                                       const G5301SigfmTemplate *b);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/libfprint/fprint-list-udev-hwdb.c b/libfprint/fprint-list-udev-hwdb.c
+index 539f3e6..a252378 100644
+--- a/libfprint/fprint-list-udev-hwdb.c
++++ b/libfprint/fprint-list-udev-hwdb.c
+@@ -163,7 +163,6 @@ static const FpIdEntry allowlist_id_table[] = {
+   { .vid = 0x27c6, .pid = 0x5125 },
+   { .vid = 0x27c6, .pid = 0x5201 },
+   { .vid = 0x27c6, .pid = 0x521d },
+-  { .vid = 0x27c6, .pid = 0x5301 },
+   { .vid = 0x27c6, .pid = 0x530c },
+   { .vid = 0x27c6, .pid = 0x532d },
+   { .vid = 0x27c6, .pid = 0x5335 },
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index f11533c..ef87287 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -134,6 +134,11 @@ driver_sources = {
+         'drivers/goodixmoc/goodix.c',
+         'drivers/goodixmoc/goodix_proto.c',
+     ),
++    'goodix5301' : files(
++        'drivers/goodix5301/goodix5301.c',
++        'drivers/goodix5301/goodix5301_proto.c',
++        'drivers/goodix5301/goodix5301_sigfm.cpp',
++    ),
+     'fpcmoc' : files('drivers/fpcmoc/fpc.c'),
+     'realtek' : files('drivers/realtek/realtek.c'),
+     'focaltech_moc' : files('drivers/focaltech_moc/focaltech_moc.c'),
+@@ -148,6 +153,7 @@ helper_sources = {
+     'openssl': files(),
+     'pixman': files(),
+     'udev': files(),
++    'opencv_sigfm': files(),
+     'virtual': files('drivers/virtual-device-listener.c'),
+ }
+ 
+diff --git a/meson.build b/meson.build
+index ab09dc1..e45ec37 100644
+--- a/meson.build
++++ b/meson.build
+@@ -111,6 +111,29 @@ gobject_introspection = dependency('gobject-introspection-1.0', required: get_op
+ # SPI
+ have_spi = host_machine.system() == 'linux'
+ 
++# Minimal OpenCV dependency for SIGFM host-side matching (goodix5301)
++opencv_core_dep = cpp.find_library('opencv_core', required: false)
++opencv_features2d_dep = cpp.find_library('opencv_features2d', required: false)
++opencv_imgproc_dep = cpp.find_library('opencv_imgproc', required: false)
++have_opencv_sigfm = (
++    opencv_core_dep.found() and
++    opencv_features2d_dep.found() and
++    opencv_imgproc_dep.found() and
++    fs.is_dir('/usr/include/opencv4')
++)
++if have_opencv_sigfm
++    opencv_sigfm_dep = declare_dependency(
++        include_directories: include_directories('/usr/include/opencv4'),
++        dependencies: [
++            opencv_core_dep,
++            opencv_features2d_dep,
++            opencv_imgproc_dep,
++        ],
++    )
++else
++    opencv_sigfm_dep = disabler()
++endif
++
+ # Drivers
+ drivers = get_option('drivers').split(',')
+ 
+@@ -141,6 +164,7 @@ drivers_info = {
+     'upeksonly': {},
+     'upekts': {},
+     'goodixmoc': {},
++    'goodix5301': { 'helper': ['opencv_sigfm'], 'optional': not have_opencv_sigfm },
+     'nb1010': {},
+     'fpcmoc': {},
+     'realtek': {},
+@@ -254,6 +278,12 @@ foreach i : driver_helpers
+         libfprint_conf.set10('HAVE_UDEV', true)
+ 
+         optional_deps += gudev_dep
++    elif i == 'opencv_sigfm'
++        if not have_opencv_sigfm
++            error('OpenCV (core, features2d, imgproc) is required for @0@'.format(driver))
++        endif
++
++        optional_deps += opencv_sigfm_dep
+     endif
+ endforeach
+ 
+diff --git a/tests/meson.build b/tests/meson.build
+index de07489..582f241 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -323,6 +323,22 @@ if 'virtual_image' in drivers
+     ]
+ endif
+ 
++if 'goodix5301' in drivers
++    goodix5301_test_exe = executable('test-goodix5301',
++        sources: 'test-goodix5301.c',
++        dependencies: [ libfprint_private_dep ],
++        link_with: libfprint_drivers,
++        c_args: common_cflags,
++        install: installed_tests,
++        install_dir: installed_tests_execdir,
++    )
++    test('goodix5301',
++        goodix5301_test_exe,
++        suite: ['unit-tests'],
++        env: envs,
++    )
++endif
++
+ unit_tests_deps = { 'fpi-assembling' : [cairo_dep] }
+ 
+ foreach test_name: unit_tests
+diff --git a/tests/test-goodix5301.c b/tests/test-goodix5301.c
+new file mode 100644
+index 0000000..4b016b3
+--- /dev/null
++++ b/tests/test-goodix5301.c
+@@ -0,0 +1,223 @@
++/*
++ * Unit tests for the Goodix 27c6:5301 protocol codec and SIGFM matcher.
++ */
++
++#include <glib.h>
++#include <math.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "drivers/goodix5301/goodix5301_proto.h"
++#include "drivers/goodix5301/goodix5301_sigfm.h"
++
++static void
++test_proto_allowlist_and_framing (void)
++{
++  g_autoptr(GByteArray) msg = g_byte_array_new ();
++  g_autoptr(GByteArray) pkts = g_byte_array_new ();
++  g_autoptr(GByteArray) out_msg = g_byte_array_new ();
++  const guint8 blocked[] = { 0xA4, 0xE0, 0xE2, 0xF0, 0xF4, 0xF8, 0x12 };
++  const guint8 nop_payload[] = { 0x00, 0x00 };
++  guint8 cfg[G5301_CONFIG_LEN];
++  guint8 cmd = 0;
++  const guint8 *payload = NULL;
++  gsize payload_len = 0;
++  G5301Reassembler r;
++
++  for (gsize i = 0; i < G_N_ELEMENTS (blocked); i++)
++    g_assert_false (g5301_encode_message (blocked[i], nop_payload, 2, TRUE, msg));
++
++  g_assert_true (g5301_encode_message (G5301_CMD_NOP, nop_payload, 2, TRUE, msg));
++  g_assert_true (g5301_verify_checksum (msg->data, msg->len));
++
++  /* Multi-packet config round-trip */
++  g5301_build_config (NULL, 0, cfg);
++  g_assert_true (g5301_verify_config_checksum (cfg));
++  g_assert_true (g5301_encode_message (G5301_CMD_UPLOAD_CONFIG, cfg, sizeof (cfg), TRUE, msg));
++  g_assert_true (g5301_packetize (msg->data, msg->len, pkts));
++  g_assert_cmpuint (pkts->len % G5301_PKT_SIZE, ==, 0);
++
++  g5301_reassembler_init (&r);
++  gint rc = 0;
++  for (gsize off = 0; off < pkts->len; off += G5301_PKT_SIZE)
++    {
++      rc = g5301_reassembler_feed (&r, pkts->data + off, G5301_PKT_SIZE, out_msg);
++      if (rc == 1)
++        break;
++      g_assert_cmpint (rc, ==, 0);
++    }
++  g_assert_cmpint (rc, ==, 1);
++  g_assert_cmpuint (out_msg->len, ==, msg->len);
++  g_assert_true (g5301_decode_message (out_msg->data, out_msg->len, TRUE,
++                                       &cmd, &payload, &payload_len));
++  g_assert_cmpuint (cmd, ==, G5301_CMD_UPLOAD_CONFIG);
++  g_assert_cmpuint (payload_len, ==, G5301_CONFIG_LEN);
++  g_assert_cmpmem (payload, payload_len, cfg, sizeof (cfg));
++  g5301_reassembler_clear (&r);
++}
++
++static void
++test_proto_chip_id_otp_crc_lfsr (void)
++{
++  const guint8 reg_id[] = { 0x02, 0xA0, 0x00, 0x22 };
++  guint32 chip_id = 0;
++  guint8 otp[32] = { 0 };
++  guint16 tcode = 0;
++  guint8 diff = 0;
++  guint8 cfg[G5301_CONFIG_LEN];
++  guint8 sample[64];
++  guint8 scrambled[64];
++  guint8 payload[G5301_IMG_PAYLOAD_BYTES] = { 0 };
++  guint32 crc;
++  guint32 calc = 0;
++  guint32 stored = 0;
++  guint16 px[4] = { 0 };
++  const guint8 packed[6] = {
++    (guint8) (((0x456 & 0x0F) << 4) | ((0x123 >> 8) & 0x0F)),
++    (guint8) (0x123 & 0xFF),
++    (guint8) (0x789 & 0xFF),
++    (guint8) ((0x456 >> 4) & 0xFF),
++    (guint8) ((0xABC >> 4) & 0xFF),
++    (guint8) (((0xABC & 0x0F) << 4) | ((0x789 >> 8) & 0x0F)),
++  };
++
++  g_assert_true (g5301_parse_chip_id (reg_id, sizeof (reg_id), &chip_id));
++  g_assert_cmpuint (chip_id, ==, 0x2202u);
++
++  otp[0x16] = 0xA7;
++  otp[0x17] = 0x58;
++  g_assert_true (g5301_parse_otp_calibration (otp, sizeof (otp), &tcode, &diff));
++  g_assert_cmpuint (tcode, ==, 176u);
++  g_assert_cmpuint (diff, ==, 0x1Bu);
++  g5301_build_config (otp, sizeof (otp), cfg);
++  g_assert_true (g5301_verify_config_checksum (cfg));
++
++  /* Standard CRC-32/MPEG-2 test vector */
++  crc = g5301_crc32_mpeg2 ((const guint8 *) "123456789", 9);
++  g_assert_cmpuint (crc, ==, 0x0376E6E7u);
++
++  /* Image payload CRC check (swapped raw tail) */
++  for (gsize i = 0; i < G5301_IMG_PACKED_BYTES; i++)
++    payload[G5301_IMG_HEADER_BYTES + i] = (guint8) (i * 37u + 11u);
++  crc = g5301_crc32_mpeg2 (payload + G5301_IMG_HEADER_BYTES, G5301_IMG_PACKED_BYTES);
++  payload[G5301_IMG_HEADER_BYTES + G5301_IMG_PACKED_BYTES + 0] = (guint8) ((crc >> 8) & 0xFFu);
++  payload[G5301_IMG_HEADER_BYTES + G5301_IMG_PACKED_BYTES + 1] = (guint8) (crc & 0xFFu);
++  payload[G5301_IMG_HEADER_BYTES + G5301_IMG_PACKED_BYTES + 2] = (guint8) ((crc >> 24) & 0xFFu);
++  payload[G5301_IMG_HEADER_BYTES + G5301_IMG_PACKED_BYTES + 3] = (guint8) ((crc >> 16) & 0xFFu);
++  g_assert_true (g5301_check_image_crc (payload, sizeof (payload), &calc, &stored));
++  g_assert_cmpuint (calc, ==, stored);
++
++  /* LFSR self-inverse */
++  for (gsize i = 0; i < sizeof (sample); i++)
++    sample[i] = (guint8) i;
++  memcpy (scrambled, sample, sizeof (sample));
++  g5301_descramble (scrambled, sizeof (scrambled), G5301_SCRAMBLE_SEED);
++  g_assert_false (memcmp (scrambled, sample, sizeof (sample)) == 0);
++  g5301_descramble (scrambled, sizeof (scrambled), G5301_SCRAMBLE_SEED);
++  g_assert_cmpmem (scrambled, sizeof (scrambled), sample, sizeof (sample));
++
++  /* 12-bit unpack */
++  g_assert_true (g5301_unpack_12bit (packed, sizeof (packed), px, 4));
++  g_assert_cmpuint (px[0], ==, 0x123u);
++  g_assert_cmpuint (px[1], ==, 0x456u);
++  g_assert_cmpuint (px[2], ==, 0x789u);
++  g_assert_cmpuint (px[3], ==, 0xABCu);
++}
++
++static void
++fill_synthetic_ridges (guint8 *img, int w, int h, guint32 seed)
++{
++  /* Deterministic non-biometric textured pattern with sharp blobs and corners
++   * so SIFT reliably extracts keypoints in unit tests. */
++  guint32 state = seed;
++
++  memset (img, 128, (gsize) (w * h));
++  for (int k = 0; k < 42; k++)
++    {
++      state = state * 1664525u + 1013904223u;
++      int cx = 8 + (int) ((state >> 16) % (guint32) (w - 16));
++      state = state * 1664525u + 1013904223u;
++      int cy = 8 + (int) ((state >> 16) % (guint32) (h - 16));
++      state = state * 1664525u + 1013904223u;
++      int r = 2 + (int) ((state >> 16) % 5u);
++      int amp = (k & 1) ? 110 : -110;
++
++      for (int dy = -r; dy <= r; dy++)
++        {
++          for (int dx = -r; dx <= r; dx++)
++            {
++              int d2 = dx * dx + dy * dy;
++              if (d2 <= r * r)
++                {
++                  int v = (int) img[(cy + dy) * w + (cx + dx)] + amp;
++                  if (v < 0)
++                    v = 0;
++                  if (v > 255)
++                    v = 255;
++                  img[(cy + dy) * w + (cx + dx)] = (guint8) v;
++                }
++            }
++        }
++    }
++}
++
++static void
++test_sigfm_roundtrip_and_matching (void)
++{
++  guint8 img_a[G5301_IMG_PIXELS];
++  guint8 img_b[G5301_IMG_PIXELS];
++  G5301SigfmTemplate *t1;
++  G5301SigfmTemplate *t1_copy;
++  G5301SigfmTemplate *t2;
++  uint8_t *buf = NULL;
++  size_t buf_len = 0;
++  int score_same;
++  int score_diff;
++
++  fill_synthetic_ridges (img_a, G5301_IMG_WIDTH, G5301_IMG_HEIGHT, 0x13579BDFu);
++  fill_synthetic_ridges (img_b, G5301_IMG_WIDTH, G5301_IMG_HEIGHT, 0x2468ACE1u);
++
++  t1 = g5301_sigfm_extract (img_a, G5301_IMG_WIDTH, G5301_IMG_HEIGHT);
++  t2 = g5301_sigfm_extract (img_b, G5301_IMG_WIDTH, G5301_IMG_HEIGHT);
++  g_assert_nonnull (t1);
++  g_assert_nonnull (t2);
++
++  buf = g5301_sigfm_serialize (t1, &buf_len);
++  g_assert_nonnull (buf);
++  g_assert_cmpuint (buf_len, >, 8);
++
++  /* Malformed buffers must be rejected */
++  g_assert_null (g5301_sigfm_deserialize (buf, buf_len - 1));
++  buf[0] ^= 0xFF;
++  g_assert_null (g5301_sigfm_deserialize (buf, buf_len));
++  buf[0] ^= 0xFF;
++
++  t1_copy = g5301_sigfm_deserialize (buf, buf_len);
++  g_assert_nonnull (t1_copy);
++  g_assert_cmpuint (g5301_sigfm_keypoint_count (t1_copy), ==,
++                    g5301_sigfm_keypoint_count (t1));
++
++  score_same = g5301_sigfm_match (t1, t1_copy);
++  score_diff = g5301_sigfm_match (t1, t2);
++  g_test_message ("SIGFM synthetic self=%d diff=%d (kps=%u/%u)",
++                  score_same, score_diff,
++                  g5301_sigfm_keypoint_count (t1),
++                  g5301_sigfm_keypoint_count (t2));
++  g_assert_cmpint (score_same, >=, G5301_SIGFM_DEFAULT_THRESH);
++  g_assert_cmpint (score_diff, <, 15);
++
++  free (buf);
++  g5301_sigfm_free (t1);
++  g5301_sigfm_free (t1_copy);
++  g5301_sigfm_free (t2);
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++  g_test_add_func ("/goodix5301/proto/allowlist-and-framing", test_proto_allowlist_and_framing);
++  g_test_add_func ("/goodix5301/proto/chip-id-otp-crc-lfsr", test_proto_chip_id_otp_crc_lfsr);
++  g_test_add_func ("/goodix5301/sigfm/roundtrip-and-matching", test_sigfm_roundtrip_and_matching);
++  return g_test_run ();
++}
+-- 
+2.43.0
+
