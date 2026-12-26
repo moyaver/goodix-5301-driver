@@ -1,22 +1,22 @@
-From 05dcd2499c8f00cb37397c85ea52d643cb9c132d Mon Sep 17 00:00:00 2001
+From 9899ec535ce8c14d304be4a0e4e202caf961c125 Mon Sep 17 00:00:00 2001
 From: Mohammad Jaber <mhammadjaber00@outlook.com>
 Date: Sat, 26 Dec 2026 07:52:37 +0200
 Subject: [PATCH] goodix5301: Add driver for Goodix 27c6:5301 (Milan F /
  GF3208) with SIGFM
 
 ---
- libfprint/drivers/goodix5301/goodix5301.c     | 1359 +++++++++++++++++
+ libfprint/drivers/goodix5301/goodix5301.c     | 1452 +++++++++++++++++
  libfprint/drivers/goodix5301/goodix5301.h     |   32 +
- .../drivers/goodix5301/goodix5301_proto.c     |  631 ++++++++
- .../drivers/goodix5301/goodix5301_proto.h     |  159 ++
+ .../drivers/goodix5301/goodix5301_proto.c     |  647 ++++++++
+ .../drivers/goodix5301/goodix5301_proto.h     |  163 ++
  .../drivers/goodix5301/goodix5301_sigfm.cpp   |  402 +++++
  .../drivers/goodix5301/goodix5301_sigfm.h     |   55 +
  libfprint/fprint-list-udev-hwdb.c             |    1 -
  libfprint/meson.build                         |    6 +
  meson.build                                   |   30 +
  tests/meson.build                             |   16 +
- tests/test-goodix5301.c                       |  223 +++
- 11 files changed, 2913 insertions(+), 1 deletion(-)
+ tests/test-goodix5301.c                       |  243 +++
+ 11 files changed, 3046 insertions(+), 1 deletion(-)
  create mode 100644 libfprint/drivers/goodix5301/goodix5301.c
  create mode 100644 libfprint/drivers/goodix5301/goodix5301.h
  create mode 100644 libfprint/drivers/goodix5301/goodix5301_proto.c
@@ -27,10 +27,10 @@ Subject: [PATCH] goodix5301: Add driver for Goodix 27c6:5301 (Milan F /
 
 diff --git a/libfprint/drivers/goodix5301/goodix5301.c b/libfprint/drivers/goodix5301/goodix5301.c
 new file mode 100644
-index 0000000..e81f189
+index 0000000..1040241
 --- /dev/null
 +++ b/libfprint/drivers/goodix5301/goodix5301.c
-@@ -0,0 +1,1359 @@
+@@ -0,0 +1,1452 @@
 +/*
 + * Goodix 27c6:5301 ("Milan F" / GF3208) fingerprint driver for libfprint.
 + *
@@ -68,13 +68,16 @@ index 0000000..e81f189
 +#define G5301_MAX_ZLPS           16
 +#define G5301_MAX_CRC_RETRIES    5
 +
-+#define G5301_ENROLL_STAGES      10
-+#define G5301_POLL_INTERVAL_MS   25
-+#define G5301_FINGER_ON_CONTRAST 25.0
++#define G5301_ENROLL_STAGES       10
++#define G5301_POLL_INTERVAL_MS    25
++#define G5301_FINGER_ON_CONTRAST  25.0
 +#define G5301_FINGER_OFF_CONTRAST 9.0
-+#define G5301_BG_QUIET_CONTRAST  8.0
-+#define G5301_STALE_BG_RISE      100.0
-+#define G5301_SETTLE_FRAMES      3
++#define G5301_BG_QUIET_CONTRAST   8.0
++#define G5301_STALE_BG_RISE       100.0
++#define G5301_REST_MOTION_MAX     12.0
++#define G5301_REST_SETTLE_FRAMES  2
++#define G5301_MAX_FIRM_WAIT       8
++#define G5301_VERIFY_BURST_MAX    4
 +
 +typedef enum {
 +  G5301_ACTION_NONE = 0,
@@ -132,6 +135,10 @@ index 0000000..e81f189
 +  gboolean            in_flight;
 +  GSource            *poll_source;
 +  gint                settle_count;
++  gint                firm_frames;
++  gint                verify_burst_count;
++  gboolean            have_prev;
++  gboolean            require_lift;
 +  gboolean            discard_first;
 +  double              best_settle_contrast;
 +  double              captured_contrast;
@@ -139,6 +146,7 @@ index 0000000..e81f189
 +  gint                enroll_stage;
 +  GPtrArray          *enroll_templates; /* GBytes* */
 +  guint16            *best_frame;
++  guint16            *prev_frame;
 +  guint16             last_frame[G5301_IMG_PIXELS];
 +  guint8              last_diff8[G5301_IMG_PIXELS];
 +};
@@ -700,6 +708,7 @@ index 0000000..e81f189
 +      return;
 +    }
 +  self->iface1_claimed = TRUE;
++  self->require_lift = FALSE;
 +
 +  ssm = fpi_ssm_new (device, open_ssm_run, OPEN_STATE_NUM);
 +  g_object_set_data (G_OBJECT (self), "goodix5301-open-ssm", ssm);
@@ -972,27 +981,50 @@ index 0000000..e81f189
 +      return;
 +    }
 +
-+  if (self->active_action == G5301_ACTION_VERIFY)
-+    {
-+      fpi_device_verify_report (device,
-+                                (ok && job->matched_idx >= 0) ? FPI_MATCH_SUCCESS
-+                                                              : FPI_MATCH_FAIL,
-+                                NULL, NULL);
-+    }
-+  else if (self->active_action == G5301_ACTION_IDENTIFY)
-+    {
-+      FpPrint *matched = NULL;
++  {
++    gboolean matched_ok = ok && job->matched_idx >= 0;
++    FpPrint *matched_print = NULL;
 +
-+      if (ok && job->matched_idx >= 0)
-+        {
-+          GPtrArray *prints = NULL;
++    if (matched_ok && self->active_action == G5301_ACTION_IDENTIFY)
++      {
++        GPtrArray *prints = NULL;
 +
-+          fpi_device_get_identify_data (device, &prints);
-+          if (prints != NULL && (guint) job->matched_idx < prints->len)
-+            matched = g_ptr_array_index (prints, (guint) job->matched_idx);
-+        }
-+      fpi_device_identify_report (device, matched, NULL, NULL);
-+    }
++        fpi_device_get_identify_data (device, &prints);
++        if (prints != NULL && (guint) job->matched_idx < prints->len)
++          matched_print = g_ptr_array_index (prints, (guint) job->matched_idx);
++        else
++          matched_ok = FALSE;
++      }
++
++    if (!matched_ok)
++      {
++        self->verify_burst_count++;
++        if (self->verify_burst_count < G5301_VERIFY_BURST_MAX)
++          {
++            fp_info ("SIGFM burst miss %d/%d; capturing next frame silently",
++                     self->verify_burst_count, G5301_VERIFY_BURST_MAX);
++            schedule_poll (self);
++            return;
++          }
++        self->require_lift = TRUE;
++      }
++    else
++      {
++        self->require_lift = FALSE;
++      }
++
++    if (self->active_action == G5301_ACTION_VERIFY)
++      {
++        fpi_device_verify_report (device,
++                                  matched_ok ? FPI_MATCH_SUCCESS
++                                             : FPI_MATCH_FAIL,
++                                  NULL, NULL);
++      }
++    else if (self->active_action == G5301_ACTION_IDENTIFY)
++      {
++        fpi_device_identify_report (device, matched_print, NULL, NULL);
++      }
++  }
 +
 +  finish_action_with_sleep (self, NULL);
 +}
@@ -1020,24 +1052,34 @@ index 0000000..e81f189
 +  tpl = g5301_sigfm_extract (self->last_diff8, G5301_IMG_WIDTH, G5301_IMG_HEIGHT);
 +  if (tpl == NULL)
 +    {
-+      fp_dbg ("SIGFM extraction failed (too few keypoints); asking retry");
-+      self->scan_state = G5301_SCAN_WAIT_FINGER_OFF;
 +      if (self->active_action == G5301_ACTION_ENROLL)
 +        {
++          fp_dbg ("SIGFM extraction failed (too few keypoints); asking retry");
++          self->scan_state = G5301_SCAN_WAIT_FINGER_OFF;
 +          fpi_device_enroll_progress (device, self->enroll_stage, NULL,
 +                                      fpi_device_retry_new (FP_DEVICE_RETRY_TOO_SHORT));
 +          schedule_poll (self);
 +        }
-+      else if (self->active_action == G5301_ACTION_VERIFY)
++      else if (self->active_action == G5301_ACTION_VERIFY ||
++               self->active_action == G5301_ACTION_IDENTIFY)
 +        {
-+          fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL,
-+                                    fpi_device_retry_new (FP_DEVICE_RETRY_TOO_SHORT));
-+          finish_action_with_sleep (self, NULL);
-+        }
-+      else if (self->active_action == G5301_ACTION_IDENTIFY)
-+        {
-+          fpi_device_identify_report (device, NULL, NULL,
++          if (self->verify_burst_count + 1 < G5301_VERIFY_BURST_MAX)
++            {
++              self->verify_burst_count++;
++              fp_info ("SIGFM extraction failed during burst %d/%d; capturing next frame silently",
++                       self->verify_burst_count, G5301_VERIFY_BURST_MAX);
++              schedule_poll (self);
++              return;
++            }
++          fp_dbg ("SIGFM extraction failed (too few keypoints); asking retry");
++          self->require_lift = TRUE;
++          self->scan_state = G5301_SCAN_WAIT_FINGER_OFF;
++          if (self->active_action == G5301_ACTION_VERIFY)
++            fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL,
 +                                      fpi_device_retry_new (FP_DEVICE_RETRY_TOO_SHORT));
++          else
++            fpi_device_identify_report (device, NULL, NULL,
++                                        fpi_device_retry_new (FP_DEVICE_RETRY_TOO_SHORT));
 +          finish_action_with_sleep (self, NULL);
 +        }
 +      return;
@@ -1184,7 +1226,10 @@ index 0000000..e81f189
 +      if (contrast < G5301_FINGER_OFF_CONTRAST)
 +        {
 +          self->scan_state = G5301_SCAN_WAIT_FINGER_ON;
++          self->require_lift = FALSE;
 +          self->settle_count = 0;
++          self->firm_frames = 0;
++          self->have_prev = FALSE;
 +          self->best_settle_contrast = 0.0;
 +          memcpy (self->background, self->last_frame, sizeof (self->background));
 +          self->bg_mean = mean;
@@ -1194,6 +1239,19 @@ index 0000000..e81f189
 +    }
 +
 +  /* Waiting for finger on */
++  if (self->verify_burst_count > 0 && contrast < G5301_FINGER_OFF_CONTRAST)
++    {
++      fp_info ("Finger lifted after %d burst attempt(s); finishing as no-match",
++               self->verify_burst_count);
++      self->require_lift = FALSE;
++      if (self->active_action == G5301_ACTION_VERIFY)
++        fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL, NULL);
++      else if (self->active_action == G5301_ACTION_IDENTIFY)
++        fpi_device_identify_report (device, NULL, NULL, NULL);
++      finish_action_with_sleep (self, NULL);
++      return;
++    }
++
 +  if (mean - self->bg_mean > G5301_STALE_BG_RISE)
 +    {
 +      fp_dbg ("Background appears stale (mean %.1f -> %.1f); refreshing",
@@ -1201,6 +1259,8 @@ index 0000000..e81f189
 +      memcpy (self->background, self->last_frame, sizeof (self->background));
 +      self->bg_mean = mean;
 +      self->settle_count = 0;
++      self->firm_frames = 0;
++      self->have_prev = FALSE;
 +      self->best_settle_contrast = 0.0;
 +      schedule_poll (self);
 +      return;
@@ -1211,6 +1271,8 @@ index 0000000..e81f189
 +      memcpy (self->background, self->last_frame, sizeof (self->background));
 +      self->bg_mean = mean;
 +      self->settle_count = 0;
++      self->firm_frames = 0;
++      self->have_prev = FALSE;
 +      self->best_settle_contrast = 0.0;
 +      schedule_poll (self);
 +      return;
@@ -1218,22 +1280,42 @@ index 0000000..e81f189
 +
 +  if (contrast >= G5301_FINGER_ON_CONTRAST)
 +    {
-+      if (self->settle_count == 0 || contrast > self->best_settle_contrast)
++      double motion = self->have_prev
++                      ? g5301_frame_motion (self->last_frame, self->prev_frame,
++                                            G5301_IMG_PIXELS)
++                      : 999.0;
++
++      memcpy (self->prev_frame, self->last_frame,
++              sizeof (guint16) * G5301_IMG_PIXELS);
++      self->have_prev = TRUE;
++
++      if (self->firm_frames == 0 || contrast > self->best_settle_contrast)
 +        {
 +          self->best_settle_contrast = contrast;
 +          memcpy (self->best_frame, self->last_frame,
 +                  sizeof (guint16) * G5301_IMG_PIXELS);
 +        }
-+      self->settle_count++;
-+      fp_dbg ("Finger on (contrast=%.1f best=%.1f settle=%d/%d)",
-+              contrast, self->best_settle_contrast,
-+              self->settle_count, G5301_SETTLE_FRAMES);
-+      if (self->settle_count >= G5301_SETTLE_FRAMES)
++      self->firm_frames++;
++
++      if (motion <= G5301_REST_MOTION_MAX)
++        self->settle_count++;
++      else
++        self->settle_count = 0;
++
++      fp_dbg ("Finger on (contrast=%.1f best=%.1f motion=%.1f settle=%d/%d firm=%d/%d)",
++              contrast, self->best_settle_contrast, motion,
++              self->settle_count, G5301_REST_SETTLE_FRAMES,
++              self->firm_frames, G5301_MAX_FIRM_WAIT);
++
++      if (self->settle_count >= G5301_REST_SETTLE_FRAMES ||
++          self->firm_frames >= G5301_MAX_FIRM_WAIT)
 +        {
 +          memcpy (self->last_frame, self->best_frame,
 +                  sizeof (guint16) * G5301_IMG_PIXELS);
 +          self->captured_contrast = self->best_settle_contrast;
 +          self->settle_count = 0;
++          self->firm_frames = 0;
++          self->have_prev = FALSE;
 +          self->best_settle_contrast = 0.0;
 +          handle_captured_frame (self);
 +          return;
@@ -1242,6 +1324,8 @@ index 0000000..e81f189
 +  else
 +    {
 +      self->settle_count = 0;
++      self->firm_frames = 0;
++      self->have_prev = FALSE;
 +      self->best_settle_contrast = 0.0;
 +    }
 +
@@ -1286,11 +1370,18 @@ index 0000000..e81f189
 +  FpiDeviceGoodix5301 *self = FPI_DEVICE_GOODIX5301 (device);
 +
 +  self->active_action = action;
-+  self->scan_state = G5301_SCAN_WAIT_FINGER_ON;
++  if ((action == G5301_ACTION_VERIFY || action == G5301_ACTION_IDENTIFY) &&
++      self->require_lift)
++    self->scan_state = G5301_SCAN_WAIT_FINGER_OFF;
++  else
++    self->scan_state = G5301_SCAN_WAIT_FINGER_ON;
 +  self->settle_count = 0;
++  self->firm_frames = 0;
++  self->have_prev = FALSE;
 +  self->discard_first = TRUE;
 +  self->best_settle_contrast = 0.0;
 +  self->captured_contrast = 0.0;
++  self->verify_burst_count = 0;
 +  self->crc_errors = 0;
 +  self->enroll_stage = 0;
 +  g_ptr_array_set_size (self->enroll_templates, 0);
@@ -1350,6 +1441,7 @@ index 0000000..e81f189
 +  g_clear_pointer (&self->cmd_tx_packets, g_byte_array_unref);
 +  g_clear_pointer (&self->enroll_templates, g_ptr_array_unref);
 +  g_clear_pointer (&self->best_frame, g_free);
++  g_clear_pointer (&self->prev_frame, g_free);
 +
 +  G_OBJECT_CLASS (fpi_device_goodix5301_parent_class)->finalize (object);
 +}
@@ -1362,6 +1454,7 @@ index 0000000..e81f189
 +  self->cmd_tx_packets = g_byte_array_new ();
 +  self->enroll_templates = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
 +  self->best_frame = g_new0 (guint16, G5301_IMG_PIXELS);
++  self->prev_frame = g_new0 (guint16, G5301_IMG_PIXELS);
 +}
 +
 +static void
@@ -1430,10 +1523,10 @@ index 0000000..3c0278d
 +G_END_DECLS
 diff --git a/libfprint/drivers/goodix5301/goodix5301_proto.c b/libfprint/drivers/goodix5301/goodix5301_proto.c
 new file mode 100644
-index 0000000..41f7a4f
+index 0000000..8cfc1d8
 --- /dev/null
 +++ b/libfprint/drivers/goodix5301/goodix5301_proto.c
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,647 @@
 +/*
 + * Protocol codec for the Goodix 27c6:5301 ("Milan F" / GF3208) reader.
 + *
@@ -1990,6 +2083,22 @@ index 0000000..41f7a4f
 +}
 +
 +double
++g5301_frame_motion (const guint16 *a, const guint16 *b, gsize count)
++{
++  guint64 total = 0;
++
++  if (a == NULL || b == NULL || count == 0)
++    return 0.0;
++  for (gsize i = 0; i < count; i++)
++    {
++      gint32 diff = (gint32) a[i] - (gint32) b[i];
++
++      total += (guint64) (diff < 0 ? -diff : diff);
++    }
++  return (double) total / (double) count;
++}
++
++double
 +g5301_ridge_contrast (const guint16 *frame,
 +                      const guint16 *background,
 +                      gint           width,
@@ -2067,10 +2176,10 @@ index 0000000..41f7a4f
 +}
 diff --git a/libfprint/drivers/goodix5301/goodix5301_proto.h b/libfprint/drivers/goodix5301/goodix5301_proto.h
 new file mode 100644
-index 0000000..a7bc9a1
+index 0000000..1e4820c
 --- /dev/null
 +++ b/libfprint/drivers/goodix5301/goodix5301_proto.h
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,163 @@
 +/*
 + * Protocol codec for the Goodix 27c6:5301 ("Milan F" / GF3208) reader.
 + *
@@ -2218,6 +2327,10 @@ index 0000000..a7bc9a1
 +
 +double   g5301_frame_mean (const guint16 *pixels,
 +                           gsize          count);
++
++double   g5301_frame_motion (const guint16 *a,
++                             const guint16 *b,
++                             gsize          count);
 +
 +double   g5301_ridge_contrast (const guint16 *frame,
 +                               const guint16 *background,
@@ -2819,10 +2932,10 @@ index de07489..582f241 100644
  foreach test_name: unit_tests
 diff --git a/tests/test-goodix5301.c b/tests/test-goodix5301.c
 new file mode 100644
-index 0000000..4b016b3
+index 0000000..6d6550b
 --- /dev/null
 +++ b/tests/test-goodix5301.c
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,243 @@
 +/*
 + * Unit tests for the Goodix 27c6:5301 protocol codec and SIGFM matcher.
 + */
@@ -2950,6 +3063,25 @@ index 0000000..4b016b3
 +}
 +
 +static void
++test_proto_frame_motion (void)
++{
++  guint16 a[16];
++  guint16 b[16];
++
++  for (gsize i = 0; i < G_N_ELEMENTS (a); i++)
++    {
++      a[i] = (guint16) (1000 + i * 3);
++      b[i] = (guint16) (a[i] + 10);
++    }
++
++  g_assert_cmpfloat_with_epsilon (g5301_frame_motion (a, a, G_N_ELEMENTS (a)), 0.0, 1e-9);
++  g_assert_cmpfloat_with_epsilon (g5301_frame_motion (a, b, G_N_ELEMENTS (a)), 10.0, 1e-9);
++  g_assert_cmpfloat_with_epsilon (g5301_frame_motion (b, a, G_N_ELEMENTS (a)), 10.0, 1e-9);
++  g_assert_cmpfloat_with_epsilon (g5301_frame_motion (a, b, 0), 0.0, 1e-9);
++  g_assert_cmpfloat_with_epsilon (g5301_frame_motion (NULL, b, G_N_ELEMENTS (a)), 0.0, 1e-9);
++}
++
++static void
 +fill_synthetic_ridges (guint8 *img, int w, int h, guint32 seed)
 +{
 +  /* Deterministic non-biometric textured pattern with sharp blobs and corners
@@ -3043,6 +3175,7 @@ index 0000000..4b016b3
 +  g_test_init (&argc, &argv, NULL);
 +  g_test_add_func ("/goodix5301/proto/allowlist-and-framing", test_proto_allowlist_and_framing);
 +  g_test_add_func ("/goodix5301/proto/chip-id-otp-crc-lfsr", test_proto_chip_id_otp_crc_lfsr);
++  g_test_add_func ("/goodix5301/proto/frame-motion", test_proto_frame_motion);
 +  g_test_add_func ("/goodix5301/sigfm/roundtrip-and-matching", test_sigfm_roundtrip_and_matching);
 +  return g_test_run ();
 +}
